@@ -1,0 +1,48 @@
+From a0c89271b5b045affb995c75bba784f80526d338 Mon Sep 17 00:00:00 2001
+From: Aaron Paterson <apaterson@pm.me>
+Date: Fri, 20 Nov 2026 21:15:29 -0600
+Subject: [PATCH] virtio_balloon: report free pages in blocks of the host's
+ page size
+
+A host that backs guest memory with pages larger than the guest's releases
+a reported range only in whole pages of its own size. Free page reporting
+defaults to pageblock_order, 2 MiB on a 4 KiB guest, so a guest whose free
+memory sits in smaller blocks reports none of it and the host keeps it all.
+
+virtio_balloon names the host's base page size as the value the reporting
+order should follow ("Ideally, the page reporting order is selected based
+on the host's base page size. However, it needs more work to report that
+value."). Given the host's page size as virtio_balloon.host_page_size,
+report blocks of that size; page_reporting_register takes a driver's order
+when page_reporting.page_reporting_order is not set on the command line.
+---
+ drivers/virtio/virtio_balloon.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/virtio/virtio_balloon.c b/drivers/virtio/virtio_balloon.c
+index d79faed..23acbe0 100644
+--- a/drivers/virtio/virtio_balloon.c
++++ b/drivers/virtio/virtio_balloon.c
+@@ -35,7 +35,9 @@
+  * whose pages are larger than the guest's gets a page back only once the
+  * balloon holds all of it, so the balloon takes blocks of that size first,
+  * as hv_balloon takes 2 MiB blocks first, and single pages when no block
+- * is free. 0 takes single pages.
++ * is free. It releases a reported range only in whole pages of that size
++ * too, so free page reporting reports blocks of that size. 0 takes single
++ * pages and reports at the default order.
+  */
+ static unsigned int host_page_size;
+ module_param(host_page_size, uint, 0444);
+@@ -1089,6 +1091,8 @@ static int virtballoon_probe(struct virtio_device *vdev)
+ #if defined(CONFIG_ARM64) && defined(CONFIG_ARM64_64K_PAGES)
+ 		vb->pr_dev_info.order = 5;
+ #endif
++		if (host_page_size > PAGE_SIZE)
++			vb->pr_dev_info.order = get_order(host_page_size);
+ 
+ 		err = page_reporting_register(&vb->pr_dev_info);
+ 		if (err)
+-- 
+2.56.0.83.g55b5fcb232
+
