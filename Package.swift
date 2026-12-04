@@ -106,7 +106,11 @@ let package = Package(
         ),
         .testTarget(
             name: "ContainerizationUnitTests",
-            dependencies: ["Containerization", "CloudHypervisor"],
+            dependencies: [
+                "Containerization",
+                "CloudHypervisor",
+                .product(name: "InMemoryLogging", package: "swift-log"),
+            ],
             path: "Tests/ContainerizationTests",
             resources: [
                 .copy("ImageTests/Resources/scratch.tar"),

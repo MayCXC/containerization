@@ -18,6 +18,8 @@ import ContainerizationError
 import ContainerizationExtras
 import ContainerizationOCI
 import Foundation
+import InMemoryLogging
+import Logging
 import Synchronization
 import Testing
 
@@ -170,6 +172,69 @@ struct LinuxProcessStdioTests {
         #expect(allocator.allocate() == Self.stdoutPort)
     }
 
+    /// Output whose reader has gone is dropped after the first failed write:
+    /// the failure is logged once, the rest of the stream is read and thrown
+    /// away without another write, and the end of the stream still reaches
+    /// the process's wait.
+    @Test(.timeLimit(.minutes(1)))
+    func dropsTheRestOfTheOutputOnceItsReaderIsGone() async throws {
+        let allocator = VsockPortAllocator(base: Self.stdoutPort)
+        let vm = StubVirtualMachineInstance()
+
+        var pipeFds: [Int32] = [-1, -1]
+        let rc = pipeFds.withUnsafeMutableBufferPointer { buf -> Int32 in
+            guard let base = buf.baseAddress else { return -1 }
+            return pipe(base)
+        }
+        try #require(rc == 0)
+        let guestEnd = FileHandle(fileDescriptor: pipeFds[1], closeOnDealloc: true)
+        let readEnd = pipeFds[0]
+
+        let agent = StubVirtualMachineAgent(
+            pid: 4242,
+            onCreateProcess: {
+                // Stand in for the guest dialing back on the stdout port.
+                guard let listener = vm.listener(forPort: Self.stdoutPort) else {
+                    throw ContainerizationError(.internalError, message: "no listener for the stdout port")
+                }
+                _ = listener.yield(FileHandle(fileDescriptor: readEnd, closeOnDealloc: false))
+            }
+        )
+
+        let writer = ReaderGoneWriter()
+        let logs = InMemoryLogHandler()
+        let stdio = IOUtil.setup(portAllocator: allocator, stdin: nil, stdout: writer, stderr: nil)
+        let process = LinuxProcess(
+            "reader-gone",
+            containerID: "c",
+            spec: Self.spec(),
+            io: stdio,
+            portAllocator: allocator,
+            ociRuntimePath: nil,
+            agent: agent,
+            vm: vm,
+            logger: Logger(label: "reader-gone", factory: { _ in logs }),
+            stdioTimeoutSeconds: 30
+        )
+        try await process.start()
+
+        // The second chunk is written once the first has been read, so the
+        // two arrive as two reads.
+        try guestEnd.write(contentsOf: Data("first\n".utf8))
+        var attempts = writer.attempts.makeAsyncIterator()
+        _ = await attempts.next()
+        try guestEnd.write(contentsOf: Data("second\n".utf8))
+        try guestEnd.close()
+
+        _ = try await process.wait()
+        try await process.delete()
+
+        #expect(writer.writes.withLock { $0 } == 1)
+        let messages = logs.entries.map { "\($0.message)" }
+        #expect(messages.filter { $0.hasPrefix("failed to write to stdout") }.count == 1)
+        #expect(!messages.contains { $0.hasPrefix("timeout waiting for IO to complete") })
+    }
+
     private static func spec() -> ContainerizationOCI.Spec {
         var spec = ContainerizationOCI.Spec()
         spec.process = LinuxProcessConfiguration(arguments: ["/bin/true"]).toOCI()
@@ -181,6 +246,29 @@ struct LinuxProcessStdioTests {
 
 private final class DiscardWriter: Writer {
     func write(_ data: Data) throws {}
+    func close() throws {}
+}
+
+/// A writer whose reader has closed its end, so every write fails with
+/// `EPIPE` as a pipe's does. It counts the writes it is asked for and
+/// announces each one as it comes.
+private final class ReaderGoneWriter: Writer {
+    let writes = Mutex(0)
+    let attempts: AsyncStream<Void>
+    private let attempted: AsyncStream<Void>.Continuation
+
+    init() {
+        let (attempts, attempted) = AsyncStream<Void>.makeStream()
+        self.attempts = attempts
+        self.attempted = attempted
+    }
+
+    func write(_ data: Data) throws {
+        writes.withLock { $0 += 1 }
+        attempted.yield()
+        throw POSIXError(.EPIPE)
+    }
+
     func close() throws {}
 }
 
