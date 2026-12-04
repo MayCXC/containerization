@@ -233,7 +233,17 @@ extension LinuxProcess {
                     }
                     try stdout.writer.write(data)
                 } catch {
-                    self.logger?.error("failed to write to stdout: \(error)")
+                    self.logger?.error("failed to write to stdout, dropping the rest of its output: \(error)")
+                    // The reader is gone, so the rest of the output is read
+                    // and dropped until the guest closes its end, as a failed
+                    // write ends the stdin relay; reading on keeps the guest's
+                    // writes from blocking on a full pipe.
+                    handles[1]?.readabilityHandler = { handle in
+                        if handle.availableData.isEmpty {
+                            handles[1]?.readabilityHandler = nil
+                            cc.yield()
+                        }
+                    }
                 }
             }
         }
@@ -250,7 +260,13 @@ extension LinuxProcess {
                     }
                     try stderr.writer.write(data)
                 } catch {
-                    self.logger?.error("failed to write to stderr: \(error)")
+                    self.logger?.error("failed to write to stderr, dropping the rest of its output: \(error)")
+                    handles[2]?.readabilityHandler = { handle in
+                        if handle.availableData.isEmpty {
+                            handles[2]?.readabilityHandler = nil
+                            cc.yield()
+                        }
+                    }
                 }
             }
         }
