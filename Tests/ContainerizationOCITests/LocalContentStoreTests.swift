@@ -83,4 +83,23 @@ struct LocalContentStoreTests {
         let blobPath = dir.appendingPathComponent("blobs/sha256").appendingPathComponent(Self.digestA)
         #expect(!FileManager.default.fileExists(atPath: blobPath.path))
     }
+
+    @Test func ingestThatThrowsLeavesNothingBehind() async throws {
+        let dir = FileManager.default.uniqueTemporaryDirectory(create: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct Failure: Error {}
+        let store = try LocalContentStore(path: dir)
+        await #expect(throws: Failure.self) {
+            try await store.ingest { tempDir in
+                try Data(repeating: 0xCD, count: 4096).write(to: tempDir.appendingPathComponent(Self.digestA))
+                throw Failure()
+            }
+        }
+
+        let ingestDir = dir.appendingPathComponent("ingest")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: ingestDir.path).isEmpty)
+        let blobPath = dir.appendingPathComponent("blobs/sha256").appendingPathComponent(Self.digestA)
+        #expect(!FileManager.default.fileExists(atPath: blobPath.path))
+    }
 }
