@@ -200,7 +200,10 @@ extension Vminitd: VirtualMachineAgent {
             freeBytes: response.freeBytes,
             availableBytes: response.availableBytes,
             committedBytes: response.committedBytes,
-            balloonBytes: response.hasBalloonBytes ? response.balloonBytes : nil
+            balloonBytes: response.hasBalloonBytes ? response.balloonBytes : nil,
+            swapTotalBytes: response.swapTotalBytes,
+            swapFreeBytes: response.swapFreeBytes,
+            swapCachedBytes: response.swapCachedBytes
         )
     }
 
@@ -236,6 +239,21 @@ extension Vminitd: VirtualMachineAgent {
             .with {
                 $0.path = path
                 $0.flags = flags
+            })
+    }
+
+    /// Disable an active swap device and detach its SCSI logical unit in the
+    /// guest when addressed by SCSI.
+    public func disableSwap(source: String, scsiAddress: SCSIAddress?) async throws {
+        _ = try await client.disableSwap(
+            .with {
+                $0.source = source
+                if let scsiAddress {
+                    $0.scsiAddress = .with {
+                        $0.target = UInt32(scsiAddress.target)
+                        $0.lun = UInt32(scsiAddress.lun)
+                    }
+                }
             })
     }
 

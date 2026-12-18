@@ -549,6 +549,145 @@ extension IntegrationSuite {
         }
     }
 
+    /// A pod with dynamic quantized swap starts with zero host swap files,
+    /// hotplugs a sparse SCSI swap quantum under memory pressure (writing real
+    /// pages and SwapCached entries to disk), and retires the quantum via
+    /// swapoff, SCSI removal, and unlink once pressure subsides so host APFS
+    /// allocation returns to zero.
+    func testPodDynamicQuantizedSwap() async throws {
+        let id = "test-pod-dynamic-quantized-swap"
+        let bs = try await bootstrap(id)
+        let swapDir = Self.binPath(name: "\(id)-swap")
+        try FileManager.default.createDirectory(at: swapDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: swapDir) }
+
+        var policy = DynamicSwapPolicy(maxSwapSize: 512.mib())
+        policy.cooldown = .seconds(2)
+        policy.sampleInterval = .milliseconds(250)
+
+        let pod = try LinuxPod(id, vmm: bs.vmm, vm: VMResources(cpus: 2, memoryInBytes: 512.mib())) { config in
+            config.bootLog = bs.bootLog
+            config.blockDeviceDriver = .virtioSCSI
+            config.dynamicSwap = DynamicSwapConfiguration(directory: swapDir, policy: policy)
+        }
+
+        try await pod.addContainer("worker", rootfs: try cloneRootfs(bs.rootfs, testID: id, containerID: "worker")) { config in
+            config.process.arguments = ["/bin/sleep", "300"]
+        }
+
+        func swapFiles() -> [URL] {
+            Self.swapFiles(in: swapDir)
+        }
+        func allocatedSwapBytes() -> UInt64 {
+            Self.allocatedSwapBytes(in: swapDir)
+        }
+
+        do {
+            try await pod.create()
+            try await pod.startContainer("worker")
+
+            // At idle boot, zero swap quanta exist on the host or in the guest.
+            let initialInfo = try await pod.memoryInfo()
+            guard initialInfo.swapTotalBytes == 0, swapFiles().isEmpty else {
+                throw IntegrationError.assert(
+                    msg: "expected zero swap at idle boot, got guest=\(initialInfo.swapTotalBytes) files=\(swapFiles())"
+                )
+            }
+
+            // Stage anonymous allocations in bounded chunks so busybox's transient
+            // command-substitution buffer stays below the 512 MiB VM ceiling until
+            // swap-0 hotplugs, then push past RAM to force real swap writes and
+            // SwapCached read-backs onto the backing file.
+            let spikeOut = BufferWriter()
+            let spikeErr = BufferWriter()
+            let spike = try await pod.execInContainer("worker", processID: "spike") { config in
+                config.arguments = [
+                    "/bin/sh", "-c",
+                    """
+                    set -e
+                    p1=$(head -c 100000000 /dev/zero | tr '\\0' 'a')
+                    p2=$(head -c 100000000 /dev/zero | tr '\\0' 'b')
+                    p3=$(head -c 100000000 /dev/zero | tr '\\0' 'c')
+                    p4=$(head -c 60000000 /dev/zero | tr '\\0' 'd')
+                    for i in $(seq 1 40); do
+                        st=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)
+                        [ "${st:-0}" -gt 0 ] && break
+                        sleep 0.25
+                    done
+                    p5=$(head -c 60000000 /dev/zero | tr '\\0' 'e')
+                    p6=$(head -c 60000000 /dev/zero | tr '\\0' 'f')
+                    sleep 1
+                    len=$(( ${#p1} + ${#p2} + ${#p3} + ${#p4} + ${#p5} + ${#p6} ))
+                    awk '/MemAvailable:|SwapTotal:|SwapFree:|SwapCached:/ {print $1, $2}' /proc/meminfo
+                    cat /proc/swaps
+                    echo "len=$len"
+                    test "$len" -eq 480000000
+                    sleep 2
+                    """,
+                ]
+                config.stdout = spikeOut
+                config.stderr = spikeErr
+            }
+            try await spike.start()
+            let sampler = Task<UInt64, Never> {
+                var peak: UInt64 = 0
+                while !Task.isCancelled {
+                    peak = max(peak, Self.allocatedSwapBytes(in: swapDir))
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                return peak
+            }
+            let spikeStatus = try await spike.wait()
+            sampler.cancel()
+            let peakAllocated = max(await sampler.value, allocatedSwapBytes())
+            let duringReport = try await pod.dynamicSwapReport()
+            let spikeStdout = String(decoding: spikeOut.data, as: UTF8.self)
+            let spikeStderr = String(decoding: spikeErr.data, as: UTF8.self)
+            guard spikeStatus.exitCode == 0 else {
+                throw IntegrationError.assert(msg: "spike process failed: \(spikeStatus) stdout=\(spikeStdout) stderr=\(spikeStderr)")
+            }
+            guard let duringReport, duringReport.allocations >= 1 else {
+                throw IntegrationError.assert(msg: "dynamic swap never allocated a quantum: \(String(describing: duringReport)) stdout=\(spikeStdout)")
+            }
+            guard peakAllocated > 0 else {
+                throw IntegrationError.assert(msg: "swap backing file never held allocated host blocks: \(spikeStdout)")
+            }
+
+            // Once the spike exits, wait for cooldown + retirement back to zero quanta and zero host files.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while ContinuousClock.now < deadline {
+                if let report = try await pod.dynamicSwapReport(),
+                    report.retirements >= 1,
+                    report.activeQuanta == 0
+                {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+
+            let finalReport = try await pod.dynamicSwapReport()
+            let finalInfo = try await pod.memoryInfo()
+            let remainingFiles = swapFiles()
+            let remainingBytes = allocatedSwapBytes()
+            try await pod.stop()
+
+            guard let finalReport, finalReport.retirements >= 1, finalReport.activeQuanta == 0 else {
+                throw IntegrationError.assert(msg: "dynamic swap did not retire back to zero quanta: \(String(describing: finalReport))")
+            }
+            guard finalInfo.swapTotalBytes == 0 else {
+                throw IntegrationError.assert(msg: "guest still reports SwapTotal=\(finalInfo.swapTotalBytes) after retirement")
+            }
+            guard remainingFiles.isEmpty, remainingBytes == 0 else {
+                throw IntegrationError.assert(
+                    msg: "swap files remained on host after retirement: files=\(remainingFiles) bytes=\(remainingBytes)"
+                )
+            }
+        } catch {
+            try? await pod.stop()
+            throw error
+        }
+    }
+
     // MARK: - Helpers
 
     /// Runs a container with a machine of its own and a disk image mounted at
@@ -652,6 +791,22 @@ extension IntegrationSuite {
         guard output.contains("/dev/sd") else {
             throw IntegrationError.assert(msg: "expected a SCSI disk (/dev/sd*) at \(path), got: \(output)")
         }
+    }
+
+    private static func swapFiles(in directory: URL) -> [URL] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.filter { $0.hasPrefix("swap-") && $0.hasSuffix(".raw") }.map { directory.appendingPathComponent($0) }
+    }
+
+    private static func allocatedSwapBytes(in directory: URL) -> UInt64 {
+        var total: UInt64 = 0
+        for url in swapFiles(in: directory) {
+            var info = stat()
+            if stat(url.path, &info) == 0 {
+                total += UInt64(info.st_blocks) * 512
+            }
+        }
+        return total
     }
 }
 #endif

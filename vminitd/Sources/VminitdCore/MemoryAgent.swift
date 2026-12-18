@@ -17,6 +17,7 @@
 #if os(Linux)
 
 import ArgumentParser
+import Cgroup
 import ContainerizationOS
 import Foundation
 import Logging
@@ -43,14 +44,17 @@ public struct MemoryAgentOption: ParsableArguments {
 
 /// Runs mem-agent-srv, the standalone program of the guest memory manager
 /// Kata Containers links into its agent:
-/// https://github.com/teawater/mem-agent/blob/4a2bed653ab6c0f8f87d99d505a2332c94613479/bin/srv/src/main.rs
+/// https://github.com/teawater/mem-agent/blob/e7a785f0/bin/srv/src/main.rs
 ///
-/// It shares the agent's cgroup, as mem-agent shares kata-agent's process.
+/// mem-agent-srv runs in its own sibling cgroup `/mem-agent` under the root
+/// cgroup so its memory and compaction shell children do not count against
+/// `/vminitd`'s 80 MiB `memory.high` monitor budget.
 /// Kata fails its agent when mem-agent cannot start and only logs it when
 /// mem-agent stops later; a separate process cannot tell the two apart, so
 /// every exit is logged as an error and the agent carries on.
 enum MemoryAgentProcess {
     static let path = "/sbin/mem-agent-srv"
+    static let cgroupPath = URL(filePath: "/mem-agent")
 
     /// mem-agent-srv's socket for runtime changes. Its default is under
     /// /var/run, which the guest does not have.
@@ -68,6 +72,9 @@ enum MemoryAgentProcess {
         )
         try debugfs.mount(createWithPerms: 0o755)
 
+        let cgManager = Cgroup2Manager(group: cgroupPath, logger: log)
+        try cgManager.create()
+
         let runner = ProcessSupervisor.default.reaperCommandRunner
         var command = Command(
             path,
@@ -78,7 +85,8 @@ enum MemoryAgentProcess {
         command.stdout = .standardOutput
         command.stderr = .standardError
         let subscription = try runner.start(&command)
-        log.info("started mem-agent-srv", metadata: ["pid": "\(command.pid)"])
+        try cgManager.addProcess(pid: command.pid)
+        log.info("started mem-agent-srv", metadata: ["pid": "\(command.pid)", "cgroup": "\(cgroupPath.path)"])
 
         Task { [command] in
             do {

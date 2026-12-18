@@ -100,6 +100,9 @@ public protocol VirtualMachineInstance: Sendable {
     /// - Parameter id: The owner whose virtiofs shares should be released
     func releaseVirtioFS(id: String) async throws
 
+    /// Whether the virtual machine supports hotplugging block devices while running.
+    var supportsBlockHotplug: Bool { get }
+
     /// Whether the virtual machine has a memory balloon, which is what
     /// `setTargetMemorySize` moves.
     var hasMemoryBalloon: Bool { get }
@@ -137,6 +140,7 @@ extension VirtualMachineInstance {
     public func releaseVirtioFS(id: String) async throws {
         // no-op default
     }
+    public var supportsBlockHotplug: Bool { false }
     public var hasMemoryBalloon: Bool { false }
     public func setTargetMemorySize(_ bytes: UInt64) async throws {
         throw ContainerizationError(.unsupported, message: "memory balloon not supported")

@@ -647,6 +647,8 @@ struct IntegrationSuite: AsyncParsableCommand {
                 Test("container free page reporting keeps guest data", testContainerFreePageReportingKeepsGuestData),
                 Test("container memory compaction", testContainerMemoryCompaction),
                 Test("pod memory balloon policy", testPodMemoryBalloonPolicy),
+                Test("pod dynamic quantized swap", testPodDynamicQuantizedSwap),
+                Test("container memory agent slab and cgroup", testContainerMemoryAgentSlabAndCgroup),
             ]
         }
         return []

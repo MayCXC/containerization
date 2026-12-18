@@ -52,6 +52,11 @@ public final class LinuxPod: Sendable {
         /// their own. The `destination` field is ignored, as the area is
         /// enabled rather than mounted.
         public var swapLayer: Mount? = nil
+        /// Optional dynamic quantized swap configuration for machines that
+        /// support runtime block hotplug (virtio-scsi on VZ or Cloud
+        /// Hypervisor). Hotplugs sparse swap quanta on demand and retires them
+        /// via `swapoff`, SCSI removal, and `unlink` once pressure subsides.
+        public var dynamicSwap: DynamicSwapConfiguration? = nil
         /// Size the machine by this policy while the pod runs, so that memory
         /// its guest does not need goes back to the host. Nil, or a machine
         /// with no memory balloon, leaves the machine at its full size.
@@ -342,6 +347,7 @@ public final class LinuxPod: Sendable {
             let vm: any VirtualMachineInstance
             let relayManager: UnixSocketRelayManager
             let balloon: (controller: MemoryBalloonController, task: Task<Void, Never>)?
+            let dynamicSwap: (controller: DynamicSwapController, task: Task<Void, Never>)?
         }
 
         func createdState(_ operation: String) throws -> CreatedState {
@@ -1120,9 +1126,12 @@ extension LinuxPod {
             for (name, volume) in blockVolumes {
                 machineStorage.volumes[name] = volume.mount
             }
-            // The swap area is attached with the machine's own storage so the
-            // guest is told the /dev path the VMM allocates it.
-            machineStorage.swap = self.config.swapLayer
+            // Attach a static boot-time swap area only when dynamic quantized
+            // swap is not configured; dynamic swap attaches and retires quanta
+            // over block hotplug after boot.
+            if self.config.dynamicSwap == nil {
+                machineStorage.swap = self.config.swapLayer
+            }
 
             // Captured into an immutable `let` so the value is safely usable
             // from the concurrent `withAgent` closure below. CH attaches a
@@ -1165,7 +1174,7 @@ extension LinuxPod {
                 let setupFailures = Mutex<[String: any Error]>([:])
                 let mountedRoots = Mutex<Set<String>>([])
                 let mountedVolumes = Mutex<Set<String>>([])
-                let hasSwapLayer = self.config.swapLayer != nil
+                let hasSwapLayer = self.config.dynamicSwap == nil && self.config.swapLayer != nil
 
                 try await vm.withAgent { agent in
                     try await agent.standardSetup()
@@ -1460,6 +1469,14 @@ extension LinuxPod {
                     }
                 }
 
+                if self.config.dynamicSwap != nil {
+                    guard vm.supportsBlockHotplug else {
+                        throw ContainerizationError(
+                            .unsupported,
+                            message: "dynamic swap requires a machine with runtime block device hotplug"
+                        )
+                    }
+                }
                 var balloon: (controller: MemoryBalloonController, task: Task<Void, Never>)?
                 if let policy = self.config.memoryBalloonPolicy, vm.hasMemoryBalloon {
                     let controller = MemoryBalloonController(policy: policy, maximum: vmConfig.memoryInBytes, logger: self.logger)
@@ -1477,7 +1494,46 @@ extension LinuxPod {
                     }
                     balloon = (controller, task)
                 }
-                state.phase = .created(.init(vm: vm, relayManager: relayManager, balloon: balloon))
+                var dynamicSwap: (controller: DynamicSwapController, task: Task<Void, Never>)?
+                if let swapConfig = self.config.dynamicSwap {
+                    let controller = DynamicSwapController(configuration: swapConfig, logger: self.logger)
+                    let task = Task {
+                        await controller.run(
+                            memoryInfo: {
+                                try await vm.withAgent { agent in
+                                    try await agent.memoryInfo()
+                                }
+                            },
+                            hotplug: { mount, ownerID in
+                                try await vm.hotplug(mount, id: ownerID)
+                            },
+                            enableSwap: { attachment, priority in
+                                try await vm.withAgent { agent in
+                                    let ociMount = ContainerizationOCI.Mount(
+                                        type: Swap.mountType,
+                                        source: attachment.source,
+                                        destination: "",
+                                        options: ["\(Swap.priorityOptionPrefix)\(priority)"]
+                                    )
+                                    try await agent.mount(ociMount, of: attachment)
+                                }
+                            },
+                            disableSwap: { attachment in
+                                try await vm.withAgent { agent in
+                                    try await agent.disableSwap(
+                                        source: attachment.source,
+                                        scsiAddress: attachment.scsiAddress
+                                    )
+                                }
+                            },
+                            releaseHotplug: { ownerID in
+                                try await vm.releaseHotplug(id: ownerID)
+                            }
+                        )
+                    }
+                    dynamicSwap = (controller, task)
+                }
+                state.phase = .created(.init(vm: vm, relayManager: relayManager, balloon: balloon, dynamicSwap: dynamicSwap))
             } catch {
                 try? await relayManager.stopAll()
                 try? await vm.stop()
@@ -1939,6 +1995,10 @@ extension LinuxPod {
 
             do {
                 createdState.balloon?.task.cancel()
+                if let dynamicSwap = createdState.dynamicSwap {
+                    dynamicSwap.task.cancel()
+                    await dynamicSwap.task.value
+                }
                 try await createdState.relayManager.stopAll()
             } catch {
                 self.logger?.error("failed to stop relay manager: \(error)")
@@ -2047,6 +2107,11 @@ extension LinuxPod {
 
             do {
                 try await vm.stop()
+                if let dynamicSwap = createdState.dynamicSwap {
+                    await dynamicSwap.controller.cleanup { ownerID in
+                        try await vm.releaseHotplug(id: ownerID)
+                    }
+                }
                 // The machine's volumes went with it. A pod created again
                 // attaches the ones its containers still mount as it boots.
                 state.blockVolumes = state.blockVolumes.compactMapValues { volume in
@@ -2335,6 +2400,14 @@ extension LinuxPod {
             try state.phase.createdState("memoryBalloonReport")
         }
         return await createdState.balloon?.controller.currentReport()
+    }
+
+    /// What the dynamic swap controller has done, or nil when none runs.
+    public func dynamicSwapReport() async throws -> DynamicSwapController.Report? {
+        let createdState = try await self.state.withLock { state in
+            try state.phase.createdState("dynamicSwapReport")
+        }
+        return await createdState.dynamicSwap?.controller.currentReport()
     }
 
     // Perform filesystem operations in a container.

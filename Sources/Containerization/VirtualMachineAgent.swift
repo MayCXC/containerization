@@ -56,6 +56,9 @@ public protocol VirtualMachineAgent: Sendable {
     /// read.
     func mount(_ mount: ContainerizationOCI.Mount, scsiAddress: SCSIAddress) async throws
     func umount(path: String, flags: Int32) async throws
+    /// Disable an active swap device (`swapoff`) and remove its SCSI device
+    /// from sysfs when `scsiAddress` is set.
+    func disableSwap(source: String, scsiAddress: SCSIAddress?) async throws
     func mkdir(path: String, all: Bool, perms: UInt32) async throws
     @discardableResult
     func kill(pid: Int32, signal: Int32) async throws -> Int32
@@ -110,6 +113,10 @@ extension VirtualMachineAgent {
 
     public func mount(_ mount: ContainerizationOCI.Mount, scsiAddress: SCSIAddress) async throws {
         throw ContainerizationError(.unsupported, message: "mount by SCSI address")
+    }
+
+    public func disableSwap(source: String, scsiAddress: SCSIAddress?) async throws {
+        throw ContainerizationError(.unsupported, message: "disableSwap")
     }
 
     /// Mount `mount` from the filesystem `attachment` describes: the disk at

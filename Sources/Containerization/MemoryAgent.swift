@@ -44,6 +44,10 @@ public struct MemoryAgent: Sendable, Codable, Equatable {
     /// The aging runs a cgroup goes through before its pages are evicted
     /// (`memcg_eviction_run_aging_count_min`).
     public var memcgEvictionRunAgingCountMin: UInt64?
+    /// Pages requested by each MGLRU eviction write (`memcg_eviction_batch_pages`),
+    /// matching Kata Containers PR #14655 for Linux 6.17+ kernels:
+    /// https://github.com/kata-containers/kata-containers/pull/14655
+    public var memcgEvictionBatchPages: UInt64?
     /// Turns off compaction (`compact_disable`).
     public var compactDisable: Bool?
     /// The seconds between compaction runs (`compact_period_secs`).
@@ -86,6 +90,7 @@ public struct MemoryAgent: Sendable, Codable, Equatable {
         add("memcg-period-psi-percent-limit", memcgPeriodPsiPercentLimit)
         add("memcg-eviction-psi-percent-limit", memcgEvictionPsiPercentLimit)
         add("memcg-eviction-run-aging-count-min", memcgEvictionRunAgingCountMin)
+        add("memcg-eviction-batch-pages", memcgEvictionBatchPages)
         add("compact-disabled", compactDisable)
         add("compact-period-secs", compactPeriodSecs)
         add("compact-period-psi-percent-limit", compactPeriodPsiPercentLimit)

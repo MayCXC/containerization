@@ -107,6 +107,7 @@ final class KernelTests {
     @Test func enableMemoryAgentPassesItsSettings() {
         var agent = MemoryAgent()
         agent.memcgDisable = true
+        agent.memcgEvictionBatchPages = 4096
         agent.compactPeriodSecs = 30
         agent.compactOrder = 2
         agent.compactSecMax = -1
@@ -116,6 +117,7 @@ final class KernelTests {
             commandLine.initArgs == [
                 "--mem-agent",
                 "--mem-agent-arg=--memcg-disabled=true",
+                "--mem-agent-arg=--memcg-eviction-batch-pages=4096",
                 "--mem-agent-arg=--compact-period-secs=30",
                 "--mem-agent-arg=--compact-sec-max=-1",
                 "--mem-agent-arg=--compact-order=2",

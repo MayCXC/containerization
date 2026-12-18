@@ -889,7 +889,8 @@ extension IntegrationSuite {
                     let now = try helper.usage()
                     evicted = max(evicted, before.ri_resident_size.saturatingSubtract(now.ri_resident_size))
                     atRisk = evicted + 64.mib() >= before.ri_resident_size
-                    log.info("free page reporting data under \(pressure.bytes / mib) MiB of pressure: resident=\(now.ri_resident_size / mib) footprint=\(now.ri_phys_footprint / mib)")
+                    log.info(
+                        "free page reporting data under \(pressure.bytes / mib) MiB of pressure: resident=\(now.ri_resident_size / mib) footprint=\(now.ri_phys_footprint / mib)")
                 }
             }
 
@@ -1882,6 +1883,107 @@ extension IntegrationSuite {
         }
         guard on.bootLog.contains(compacted) else {
             throw IntegrationError.assert(msg: "mem-agent never logged '\(compacted)' for its compaction's sh")
+        }
+    }
+
+    /// With mem-agent enabled on a 16 KiB host, verifies:
+    /// 1. mem-agent-srv runs in its own `/mem-agent` sibling cgroup with host-page
+    ///    aligned `--compact-order=2` and zero `/vminitd` memory.high warnings;
+    /// 2. MemoryReducer starts and reclaims cold file page cache plus SReclaimable
+    ///    slab via `/sys/fs/cgroup/memory.reclaim` with `swappiness=0`.
+    func testContainerMemoryAgentSlabAndCgroup() async throws {
+        try Self.requireMemoryAgent()
+
+        let id = "test-container-mem-agent-slab"
+        var commandLine = Kernel.CommandLine(debug: false, panic: 0)
+        commandLine.setAgentLogLevel(level: .debug)
+        commandLine.enableMemoryAgent()
+
+        let bs = try await bootstrap(id, commandLine: commandLine)
+        let bootLogURL = URL(filePath: bootlogDir).appendingPathComponent("\(id).log")
+        let buffer = BufferWriter()
+
+        let container = try LinuxContainer(id, rootfs: bs.rootfs, vmm: bs.vmm) { config in
+            config.memoryInBytes = 1024.mib()
+            config.process.arguments = [
+                "/bin/sh", "-c",
+                """
+                cat /proc/cmdline
+                echo "---"
+                dd if=/dev/urandom of=/tmp/cold.bin bs=1M count=320 2>/dev/null
+                cat /tmp/cold.bin > /dev/null
+                mkdir -p /tmp/dentries
+                i=0
+                while [ $i -lt 4000 ]; do
+                    : > /tmp/dentries/f_$i
+                    i=$((i + 1))
+                done
+                ls /tmp/dentries > /dev/null
+                before=$(awk '/^Active\\(file\\):|^Inactive\\(file\\):|^SReclaimable:/ {s+=$2} END {print s}' /proc/meminfo)
+                echo "before_kb=$before"
+                for t in $(seq 1 35); do
+                    now=$(awk '/^Active\\(file\\):|^Inactive\\(file\\):|^SReclaimable:/ {s+=$2} END {print s}' /proc/meminfo)
+                    if [ "$((before - now))" -gt 102400 ]; then
+                        echo "after_kb=$now"
+                        exit 0
+                    fi
+                    sleep 1
+                done
+                echo "after_kb=$now"
+                """,
+            ]
+            config.process.stdout = buffer
+            config.bootLog = .file(path: bootLogURL, append: false)
+        }
+
+        do {
+            try await container.create()
+            try await container.start()
+            let status = try await container.wait()
+            try await container.stop()
+
+            guard status.exitCode == 0 else {
+                throw IntegrationError.assert(msg: "slab/cache probe exited \(status)")
+            }
+
+            let out = String(decoding: buffer.data, as: UTF8.self)
+            let bootLog = String(decoding: (try? Data(contentsOf: bootLogURL)) ?? Data(), as: UTF8.self)
+
+            #if arch(arm64)
+            guard out.contains("--mem-agent-arg=--compact-order=2") else {
+                throw IntegrationError.assert(msg: "expected host-page aligned --compact-order=2 in cmdline: \(out)")
+            }
+            #endif
+            guard bootLog.contains("cgroup: /mem-agent") else {
+                throw IntegrationError.assert(msg: "expected mem-agent-srv isolated in /mem-agent cgroup")
+            }
+            guard bootLog.contains("eviction_batch_pages: 4096") else {
+                throw IntegrationError.assert(msg: "expected mem-agent-srv eviction_batch_pages=4096 for Linux 6.17+")
+            }
+            guard bootLog.contains("started memory reducer") else {
+                throw IntegrationError.assert(msg: "expected memory reducer to start beside mem-agent")
+            }
+            guard !bootLog.contains("failed to set SCHED_IDLE") else {
+                throw IntegrationError.assert(msg: "memory reducer failed to set SCHED_IDLE")
+            }
+
+            var beforeKb: Int64 = 0
+            var afterKb: Int64 = 0
+            for line in out.split(separator: "\n") {
+                if line.hasPrefix("before_kb="), let v = Int64(line.dropFirst("before_kb=".count)) {
+                    beforeKb = v
+                } else if line.hasPrefix("after_kb="), let v = Int64(line.dropFirst("after_kb=".count)) {
+                    afterKb = v
+                }
+            }
+            guard beforeKb - afterKb > 102_400 else {
+                throw IntegrationError.assert(
+                    msg: "expected memory reducer to reclaim > 100 MiB of cache and slab, before=\(beforeKb) kB after=\(afterKb) kB"
+                )
+            }
+        } catch {
+            try? await container.stop()
+            throw error
         }
     }
 

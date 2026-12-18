@@ -10,6 +10,8 @@ service SandboxContext {
   rpc Mount(MountRequest) returns (MountResponse);
   // Unmount a filesystem.
   rpc Umount(UmountRequest) returns (UmountResponse);
+  // Disable an active swap device and detach its SCSI logical unit if addressed by SCSI.
+  rpc DisableSwap(DisableSwapRequest) returns (DisableSwapResponse);
   // Set an environment variable on the init process.
   rpc Setenv(SetenvRequest) returns (SetenvResponse);
   // Get an environment variable from the init process.
@@ -185,6 +187,15 @@ message UmountRequest {
 }
 
 message UmountResponse {}
+
+message DisableSwapRequest {
+  string source = 1;
+  // When set, the guest resolves the block device at this SCSI address, runs
+  // swapoff on it, and deletes the SCSI device via sysfs.
+  ScsiAddress scsi_address = 2;
+}
+
+message DisableSwapResponse {}
 
 message SetenvRequest {
   string key = 1;
@@ -581,4 +592,10 @@ message MemoryInfoResponse {
   uint64 committed_bytes = 4;
   // Balloon, absent when the kernel does not print it.
   optional uint64 balloon_bytes = 5;
+  // SwapTotal.
+  uint64 swap_total_bytes = 6;
+  // SwapFree.
+  uint64 swap_free_bytes = 7;
+  // SwapCached.
+  uint64 swap_cached_bytes = 8;
 }

@@ -735,22 +735,43 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
             ])
 
         do {
+            let source = try await mountSource(of: request)
             #if os(Linux)
             // A swap area is enabled, not mounted: the host attaches it as a
-            // block device and marks it with this type so the size and the
-            // guest device path travel the same way a mount's do.
+            // block device and marks it with this type so the device path or
+            // SCSI address travels the same way a mount's do.
             if request.type == Swap.mountType {
-                let size = try Swap.size(ofDeviceAt: request.source)
-                try Swap.enable(path: request.source, size: size)
+                let priority = Swap.priority(fromOptions: request.options)
+                let size: UInt64
+                do {
+                    size = try Swap.size(ofDeviceAt: source)
+                } catch {
+                    guard !request.hasScsiAddress, source.hasPrefix("/dev/vd") else { throw error }
+                    triggerPCIRescan()
+                    var resolved: UInt64?
+                    for _ in 1...20 {
+                        try? await Task.sleep(for: .milliseconds(100))
+                        if let found = try? Swap.size(ofDeviceAt: source) {
+                            resolved = found
+                            break
+                        }
+                    }
+                    guard let resolved else { throw error }
+                    size = resolved
+                }
+                try Swap.enable(path: source, size: size, priority: priority)
                 log.info(
                     "swap enabled",
-                    metadata: ["device": "\(request.source)", "bytes": "\(size)"]
+                    metadata: [
+                        "device": "\(source)",
+                        "bytes": "\(size)",
+                        "priority": "\(priority.map(String.init) ?? "default")",
+                    ]
                 )
                 return .init()
             }
             #endif
 
-            let source = try await mountSource(of: request)
             let mnt = ContainerizationOS.Mount(
                 type: request.type,
                 source: source,
@@ -832,6 +853,70 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
                 "device": "\(device)",
             ])
         return device
+    }
+
+    private func triggerPCIRescan() {
+        if let rescan = FileHandle(forWritingAtPath: "/sys/bus/pci/rescan") {
+            defer { try? rescan.close() }
+            do {
+                try rescan.write(contentsOf: Data("1".utf8))
+                log.info("mount: triggered PCI bus rescan for hot-plugged device")
+            } catch {
+                log.error("mount: PCI rescan write failed", metadata: ["error": "\(error)"])
+            }
+        } else {
+            log.error("mount: cannot open /sys/bus/pci/rescan")
+        }
+    }
+
+    public func disableSwap(
+        request: Com_Apple_Containerization_Sandbox_V3_DisableSwapRequest,
+        context: GRPCCore.ServerContext
+    ) async throws -> Com_Apple_Containerization_Sandbox_V3_DisableSwapResponse {
+        log.debug(
+            "disableSwap",
+            metadata: [
+                "source": "\(request.source)",
+                "scsiAddress": "\(request.hasScsiAddress ? "\(request.scsiAddress.target):\(request.scsiAddress.lun)" : "none")",
+            ])
+
+        #if os(Linux)
+        do {
+            let finder = SCSIDiskFinder()
+            let device: String
+            if request.hasScsiAddress {
+                let address = request.scsiAddress
+                guard let found = finder.blockDevice(target: address.target, lun: address.lun) else {
+                    throw ContainerizationError(
+                        .notFound,
+                        message: "no block device present at SCSI target \(address.target) LUN \(address.lun)"
+                    )
+                }
+                device = found
+            } else {
+                device = request.source
+            }
+
+            // swapoff(2) migrates resident swap slots back into RAM or another
+            // swap area and can block for seconds, so keep it off the NIO loop.
+            try await runOnDedicatedThread {
+                try Swap.off(path: device)
+            }
+
+            if request.hasScsiAddress {
+                let address = request.scsiAddress
+                try finder.remove(target: address.target, lun: address.lun)
+            }
+
+            log.info("swap disabled", metadata: ["device": "\(device)"])
+            return .init()
+        } catch {
+            log.error("disableSwap", metadata: ["error": "\(error)"])
+            throw RPCError(code: .internalError, message: "disableSwap", cause: error)
+        }
+        #else
+        fatalError("disableSwap not supported on platform")
+        #endif
     }
 
     public func filesystemOperation(request: Com_Apple_Containerization_Sandbox_V3_FilesystemOperationRequest, context: GRPCCore.ServerContext)
@@ -1877,6 +1962,9 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
             if let balloonBytes = info.balloonBytes {
                 $0.balloonBytes = balloonBytes
             }
+            $0.swapTotalBytes = info.swapTotalBytes
+            $0.swapFreeBytes = info.swapFreeBytes
+            $0.swapCachedBytes = info.swapCachedBytes
         }
     }
 

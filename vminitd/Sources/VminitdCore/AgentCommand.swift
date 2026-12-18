@@ -156,6 +156,7 @@ public struct AgentCommand: AsyncParsableCommand {
 
         if memoryAgent.enabled {
             try MemoryAgentProcess.start(memoryAgent, logLevel: options.resolvedLogLevel(), log: log)
+            MemoryReducer.start(log: log)
         }
 
         let eg = MultiThreadedEventLoopGroup(numberOfThreads: 1)
