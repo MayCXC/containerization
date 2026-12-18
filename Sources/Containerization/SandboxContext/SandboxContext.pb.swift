@@ -491,6 +491,41 @@ public nonisolated struct Com_Apple_Containerization_Sandbox_V3_UmountResponse: 
   public init() {}
 }
 
+public nonisolated struct Com_Apple_Containerization_Sandbox_V3_DisableSwapRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var source: String = String()
+
+  /// When set, the guest resolves the block device at this SCSI address, runs
+  /// swapoff on it, and deletes the SCSI device via sysfs.
+  public var scsiAddress: Com_Apple_Containerization_Sandbox_V3_ScsiAddress {
+    get {_scsiAddress ?? Com_Apple_Containerization_Sandbox_V3_ScsiAddress()}
+    set {_scsiAddress = newValue}
+  }
+  /// Returns true if `scsiAddress` has been explicitly set.
+  public var hasScsiAddress: Bool {self._scsiAddress != nil}
+  /// Clears the value of `scsiAddress`. Subsequent reads from it will return its default value.
+  public mutating func clearScsiAddress() {self._scsiAddress = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _scsiAddress: Com_Apple_Containerization_Sandbox_V3_ScsiAddress? = nil
+}
+
+public nonisolated struct Com_Apple_Containerization_Sandbox_V3_DisableSwapResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Com_Apple_Containerization_Sandbox_V3_SetenvRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1968,6 +2003,15 @@ public nonisolated struct Com_Apple_Containerization_Sandbox_V3_MemoryInfoRespon
   /// Clears the value of `balloonBytes`. Subsequent reads from it will return its default value.
   public mutating func clearBalloonBytes() {self._balloonBytes = nil}
 
+  /// SwapTotal.
+  public var swapTotalBytes: UInt64 = 0
+
+  /// SwapFree.
+  public var swapFreeBytes: UInt64 = 0
+
+  /// SwapCached.
+  public var swapCachedBytes: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2581,6 +2625,64 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_UmountResponse: Swif
   }
 
   public static func ==(lhs: Com_Apple_Containerization_Sandbox_V3_UmountResponse, rhs: Com_Apple_Containerization_Sandbox_V3_UmountResponse) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Com_Apple_Containerization_Sandbox_V3_DisableSwapRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DisableSwapRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}source\0\u{3}scsi_address\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.source) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._scsiAddress) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.source.isEmpty {
+      try visitor.visitSingularStringField(value: self.source, fieldNumber: 1)
+    }
+    try { if let v = self._scsiAddress {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Com_Apple_Containerization_Sandbox_V3_DisableSwapRequest, rhs: Com_Apple_Containerization_Sandbox_V3_DisableSwapRequest) -> Bool {
+    if lhs.source != rhs.source {return false}
+    if lhs._scsiAddress != rhs._scsiAddress {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Com_Apple_Containerization_Sandbox_V3_DisableSwapResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DisableSwapResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Com_Apple_Containerization_Sandbox_V3_DisableSwapResponse, rhs: Com_Apple_Containerization_Sandbox_V3_DisableSwapResponse) -> Bool {
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5160,7 +5262,7 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_MemoryInfoRequest: S
 
 nonisolated extension Com_Apple_Containerization_Sandbox_V3_MemoryInfoResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".MemoryInfoResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}total_bytes\0\u{3}free_bytes\0\u{3}available_bytes\0\u{3}committed_bytes\0\u{3}balloon_bytes\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}total_bytes\0\u{3}free_bytes\0\u{3}available_bytes\0\u{3}committed_bytes\0\u{3}balloon_bytes\0\u{3}swap_total_bytes\0\u{3}swap_free_bytes\0\u{3}swap_cached_bytes\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5173,6 +5275,9 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_MemoryInfoResponse: 
       case 3: try { try decoder.decodeSingularUInt64Field(value: &self.availableBytes) }()
       case 4: try { try decoder.decodeSingularUInt64Field(value: &self.committedBytes) }()
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self._balloonBytes) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.swapTotalBytes) }()
+      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.swapFreeBytes) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.swapCachedBytes) }()
       default: break
       }
     }
@@ -5198,6 +5303,15 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_MemoryInfoResponse: 
     try { if let v = self._balloonBytes {
       try visitor.visitSingularUInt64Field(value: v, fieldNumber: 5)
     } }()
+    if self.swapTotalBytes != 0 {
+      try visitor.visitSingularUInt64Field(value: self.swapTotalBytes, fieldNumber: 6)
+    }
+    if self.swapFreeBytes != 0 {
+      try visitor.visitSingularUInt64Field(value: self.swapFreeBytes, fieldNumber: 7)
+    }
+    if self.swapCachedBytes != 0 {
+      try visitor.visitSingularUInt64Field(value: self.swapCachedBytes, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5207,6 +5321,9 @@ nonisolated extension Com_Apple_Containerization_Sandbox_V3_MemoryInfoResponse: 
     if lhs.availableBytes != rhs.availableBytes {return false}
     if lhs.committedBytes != rhs.committedBytes {return false}
     if lhs._balloonBytes != rhs._balloonBytes {return false}
+    if lhs.swapTotalBytes != rhs.swapTotalBytes {return false}
+    if lhs.swapFreeBytes != rhs.swapFreeBytes {return false}
+    if lhs.swapCachedBytes != rhs.swapCachedBytes {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -107,6 +107,7 @@ int CZ_pidfd_getfd(int pidfd, int targetfd, unsigned int flags);
 dev_t CZ_makedev(unsigned int major, unsigned int minor);
 
 int CZ_prctl_set_no_new_privs();
+int CZ_set_thread_sched_idle();
 
 // Mirrors struct statfs (minus its reserved padding). struct statfs itself
 // isn't reliably importable from Swift across all target architectures via

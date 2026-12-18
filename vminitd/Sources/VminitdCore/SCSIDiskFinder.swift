@@ -96,6 +96,17 @@ package struct SCSIDiskFinder: Sendable {
         }
         return node.path
     }
+    /// Asks the kernel to remove the SCSI device at `0:0:<target>:<lun>` via
+    /// its sysfs `delete` attribute before the host detaches the logical unit,
+    /// matching Kata's SCSI removal path:
+    /// https://github.com/kata-containers/kata-containers/blob/87c7b0211862/src/agent/src/device/scsi_device_handler.rs
+    package func remove(target: UInt32, lun: UInt32) throws {
+        let deletePath = sys.appendingPathComponent("bus/scsi/devices/0:0:\(target):\(lun)/delete")
+        guard FileManager.default.fileExists(atPath: deletePath.path) else {
+            return
+        }
+        try Data("1".utf8).write(to: deletePath)
+    }
 }
 
 #endif

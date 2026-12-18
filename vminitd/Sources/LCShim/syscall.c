@@ -15,6 +15,7 @@
  */
 
 #ifdef __linux__
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -45,6 +46,13 @@ dev_t CZ_makedev(unsigned int major, unsigned int minor) {
 
 int CZ_prctl_set_no_new_privs() {
   return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+}
+
+int CZ_set_thread_sched_idle() {
+  // Musl stubs sched_setscheduler() with ENOSYS; invoke the Linux syscall
+  // directly for the calling thread (pid 0) with SCHED_IDLE (5).
+  struct sched_param param = {0};
+  return (int)syscall(SYS_sched_setscheduler, 0, 5, &param);
 }
 
 int CZ_setrlimit(int resource, unsigned long long soft,

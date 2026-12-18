@@ -1,0 +1,157 @@
+# mem-agent patch: configure MGLRU eviction batch size for Linux 6.17+ kernels.
+#
+# Linux commit af827e090489 ("mm: vmscan: apply proportional reclaim pressure
+# for memcg when MGLRU is enabled") changed lru_gen run_eviction() to cap each
+# batch at nr_to_reclaim instead of scanning a full LRU batch when asked for 1
+# page. On Linux 6.17+ (including 6.18.5), mem-agent's hardcoded nr_to_reclaim
+# of 1 evicts a single 4 KiB page per write, throttling page cache eviction to
+# a few MiB/s and stalling on no progress with gigabytes left in the oldest
+# generation.
+#
+# Mirrors Kata Containers PR #14655: default eviction_batch_pages to 4096,
+# expose --memcg-eviction-batch-pages on mem-agent-srv, and skip reading
+# /proc/meminfo for swap availability when memcg swap is disabled.
+# https://github.com/kata-containers/kata-containers/pull/14655
+# https://github.com/torvalds/linux/commit/af827e090489
+#
+# Applied automatically by `make build-mem-agent` before `cargo build`.
+# Targets teawater/mem-agent v0.1.0 (e7a785f0) in .local/mem-agent.
+
+diff --git a/crates/mem-agent-lib/src/memcg.rs b/crates/mem-agent-lib/src/memcg.rs
+index 4be6e7d..c3e9c8c 100644
+--- a/crates/mem-agent-lib/src/memcg.rs
++++ b/crates/mem-agent-lib/src/memcg.rs
+@@ -32,6 +32,7 @@ pub struct SingleOptionConfig {
+     pub period_psi_percent_limit: Option<u8>,
+     pub eviction_psi_percent_limit: Option<u8>,
+     pub eviction_run_aging_count_min: Option<u64>,
++    pub eviction_batch_pages: Option<u64>,
+ }
+ 
+ #[derive(Debug, Clone, Default)]
+@@ -59,6 +60,7 @@ pub struct SingleConfig {
+     pub period_psi_percent_limit: u8,
+     pub eviction_psi_percent_limit: u8,
+     pub eviction_run_aging_count_min: u64,
++    pub eviction_batch_pages: u64,
+ }
+ 
+ impl Default for SingleConfig {
+@@ -71,6 +73,7 @@ impl Default for SingleConfig {
+             period_psi_percent_limit: 1,
+             eviction_psi_percent_limit: 1,
+             eviction_run_aging_count_min: 3,
++            eviction_batch_pages: 4096,
+         }
+     }
+ }
+@@ -108,6 +111,9 @@ impl SingleConfig {
+         if let Some(p) = new_config.eviction_run_aging_count_min {
+             self.eviction_run_aging_count_min = p;
+         }
++        if let Some(p) = new_config.eviction_batch_pages {
++            self.eviction_batch_pages = p;
++        }
+ 
+         need_reset
+     }
+@@ -1241,12 +1247,16 @@ impl MemCG {
+                         ei.last_min_lru_anon = ci.min_lru_anon;
+                     }
+ 
+-                    let swap_not_available = match self.swap_not_available() {
+-                        Ok(b) => b,
+-                        Err(e) => {
+-                            ret = Err(anyhow!("swap_not_available failed: {:?}", e));
+-                            break 'main_loop;
++                    let swap_not_available = if swap {
++                        match self.swap_not_available() {
++                            Ok(b) => b,
++                            Err(e) => {
++                                ret = Err(anyhow!("swap_not_available failed: {:?}", e));
++                                break 'main_loop;
++                            }
+                         }
++                    } else {
++                        true
+                     };
+ 
+                     // get swapiness
+@@ -1280,7 +1290,13 @@ impl MemCG {
+                         swappiness
+                     );
+ 
+-                    match mglru::run_eviction(ci.memcg_id, ci.numa_id, ci.min_seq, swappiness, 1) {
++                    match mglru::run_eviction(
++                        ci.memcg_id,
++                        ci.numa_id,
++                        ci.min_seq,
++                        swappiness,
++                        config.eviction_batch_pages.max(1) as usize,
++                    ) {
+                         Ok(_) => {}
+                         Err(e) => {
+                             error!(
+diff --git a/crates/share/src/option.rs b/crates/share/src/option.rs
+index 7768186..d1b1846 100644
+--- a/crates/share/src/option.rs
++++ b/crates/share/src/option.rs
+@@ -18,6 +18,7 @@ pub struct CgroupMemcgSetOption {
+     memcg_period_psi_percent_limit: Option<u8>,
+     memcg_eviction_psi_percent_limit: Option<u8>,
+     memcg_eviction_run_aging_count_min: Option<u64>,
++    memcg_eviction_batch_pages: Option<u64>,
+     no_subdir: Option<bool>,
+ }
+ 
+@@ -57,6 +58,9 @@ impl FromStr for CgroupMemcgSetOption {
+                 "eviction-run-aging-count-min" => {
+                     cg.memcg_eviction_run_aging_count_min = Some(value.parse::<u64>()?)
+                 }
++                "eviction-batch-pages" => {
++                    cg.memcg_eviction_batch_pages = Some(value.parse::<u64>()?)
++                }
+                 "no-subdir" => cg.no_subdir = Some(value.parse::<bool>()?),
+                 _ => return Err(anyhow!("{} is invalid", key)),
+             }
+@@ -108,6 +112,8 @@ pub struct MemcgSetupOption {
+     memcg_eviction_psi_percent_limit: Option<u8>,
+     #[structopt(long)]
+     memcg_eviction_run_aging_count_min: Option<u64>,
++    #[structopt(long)]
++    memcg_eviction_batch_pages: Option<u64>,
+     #[structopt(long)]
+     memcg_cgroups: Vec<CgroupMemcgSetOption>,
+ }
+@@ -138,7 +144,8 @@ impl MemcgSetupOption {
+             memcg_period_secs => period_secs,
+             memcg_period_psi_percent_limit => period_psi_percent_limit,
+             memcg_eviction_psi_percent_limit => eviction_psi_percent_limit,
+-            memcg_eviction_run_aging_count_min => eviction_run_aging_count_min
++            memcg_eviction_run_aging_count_min => eviction_run_aging_count_min,
++            memcg_eviction_batch_pages => eviction_batch_pages
+         ]);
+ 
+         for cg in self.memcg_cgroups.iter() {
+@@ -154,7 +161,8 @@ impl MemcgSetupOption {
+                 memcg_period_secs => period_secs,
+                 memcg_period_psi_percent_limit => period_psi_percent_limit,
+                 memcg_eviction_psi_percent_limit => eviction_psi_percent_limit,
+-                memcg_eviction_run_aging_count_min => eviction_run_aging_count_min
++                memcg_eviction_run_aging_count_min => eviction_run_aging_count_min,
++                memcg_eviction_batch_pages => eviction_batch_pages
+             ]);
+ 
+             let ccs = config
+diff --git a/crates/share/src/rpc.rs b/crates/share/src/rpc.rs
+index 167a8a3..68d5fb5 100644
+--- a/crates/share/src/rpc.rs
++++ b/crates/share/src/rpc.rs
+@@ -93,6 +93,7 @@ fn rpc_memcg_single_config_to_single_option_config(
+         period_psi_percent_limit: sc.period_psi_percent_limit.map(|val| val as u8),
+         eviction_psi_percent_limit: sc.eviction_psi_percent_limit.map(|val| val as u8),
+         eviction_run_aging_count_min: sc.eviction_run_aging_count_min,
++        eviction_batch_pages: None,
+     }
+ }
+

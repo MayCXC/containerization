@@ -36,6 +36,14 @@
 #define SWAP_FLAG_DISCARD_PAGES 0x40000
 #endif
 
+#ifndef SWAP_FLAG_PREFER
+#define SWAP_FLAG_PREFER 0x8000
+#endif
+
+#ifndef SWAP_FLAG_PRIO_MASK
+#define SWAP_FLAG_PRIO_MASK 0x7fff
+#endif
+
 #endif /* __linux__ */
 
 #endif /* __LINUX_SHIM_H */

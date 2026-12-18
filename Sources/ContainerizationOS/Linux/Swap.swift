@@ -60,14 +60,33 @@ public struct Swap: Sendable {
     /// https://github.com/kata-containers/kata-containers/blob/main/src/agent/src/rpc.rs
     public static let mountType = "swap"
 
+    /// Option prefix for explicit swap priority (`pri=<N>`), matching Linux
+    /// `swapon` and `fstab` syntax.
+    public static let priorityOptionPrefix = "pri="
+
+    /// Parse an explicit swap priority from mount options (`pri=<N>`), if present.
+    public static func priority(fromOptions options: [String]) -> Int32? {
+        for option in options {
+            if option.hasPrefix(Self.priorityOptionPrefix),
+                let value = Int32(option.dropFirst(Self.priorityOptionPrefix.count)),
+                value >= 0
+            {
+                return value
+            }
+        }
+        return nil
+    }
+
     #if os(Linux)
     /// Format the swap area at `path` and enable it.
     ///
     /// `path` may be a block device or a file that already has its final size,
-    /// which is what `size` describes; `create` makes such a file.
-    public static func enable(path: String, size: UInt64, pageSize: Int = 4096) throws {
+    /// which is what `size` describes; `create` makes such a file. When
+    /// `priority` is given, it is passed via `SWAP_FLAG_PREFER` so the kernel
+    /// fills higher-priority areas before spilling into lower-priority ones.
+    public static func enable(path: String, size: UInt64, pageSize: Int = 4096, priority: Int32? = nil) throws {
         try format(path: path, size: size, pageSize: pageSize)
-        try on(path: path)
+        try on(path: path, priority: priority)
     }
 
     /// Write the swap area header the kernel expects to an existing block
@@ -134,12 +153,31 @@ public struct Swap: Sendable {
     /// Enable the swap area at `path`, asking the kernel to discard the blocks
     /// it stops using so the file backing the area does not keep them.
     ///
+    /// When `priority` is supplied, `SWAP_FLAG_PREFER` assigns it explicitly;
+    /// Linux 6.x assigns all unspecified areas `DEF_SWAP_PRIO` (-1), which
+    /// stripes pages across them round-robin instead of packing into the
+    /// earliest areas as systemd-swap's descending priorities do:
+    /// https://github.com/torvalds/linux/blob/master/mm/swapfile.c
+    /// https://github.com/Nefelim4ag/systemd-swap/blob/master/src/systemd-swap.py
+    ///
     /// Ours: kata enables its swap with no flags, which suits an area on a
     /// host disk that was sized once and stays that size.
     /// https://github.com/kata-containers/kata-containers/blob/main/src/agent/src/rpc.rs
-    public static func on(path: String) throws {
+    public static func on(path: String, priority: Int32? = nil) throws {
         try markSolidState(devicePath: path)
-        guard swapon(path, SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_PAGES) == 0 else {
+        var flags: Int32 = SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_PAGES
+        if let priority {
+            flags |= SWAP_FLAG_PREFER | (priority & SWAP_FLAG_PRIO_MASK)
+        }
+        guard swapon(path, flags) == 0 else {
+            throw POSIXError.fromErrno()
+        }
+    }
+
+    /// Disable the swap area at `path`, migrating any resident swap slots back
+    /// into guest RAM or other active swap areas before returning.
+    public static func off(path: String) throws {
+        guard swapoff(path) == 0 else {
             throw POSIXError.fromErrno()
         }
     }

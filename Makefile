@@ -281,14 +281,16 @@ endif
 # (Ubuntu's busybox-static) is installed to $(BUSYBOX_BIN) beside it.
 #
 # Prerequisite: clone mem-agent into .local/mem-agent. There is no fetch
-# target; pin the revision deliberately. kata-20250627 is the revision
-# Kata Containers' copy of the library was taken from:
-#   git clone -b kata-20250627 https://github.com/teawater/mem-agent .local/mem-agent
+# target; pin the revision deliberately. v0.1.0 (e7a785f0) carries the
+# max(mem, io) PSI fix and skipped-period accounting; build-mem-agent applies
+# scripts/patches/mem-agent-eviction-batch-pages.patch (Kata PR #14655) for
+# Linux 6.17+ MGLRU batch eviction:
+#   git clone -b v0.1.0 https://github.com/teawater/mem-agent .local/mem-agent
 build-mem-agent:
 ifeq (,$(wildcard .local/mem-agent/Cargo.toml))
 	@echo "missing .local/mem-agent source checkout." >&2
 	@echo "clone the mem-agent repo into .local/mem-agent before running this target, e.g.:" >&2
-	@echo "  git clone -b kata-20250627 https://github.com/teawater/mem-agent .local/mem-agent" >&2
+	@echo "  git clone -b v0.1.0 https://github.com/teawater/mem-agent .local/mem-agent" >&2
 	@exit 1
 endif
 	$(call linux_run,export HOME=/root && \
@@ -302,6 +304,15 @@ endif
 		. /root/.cargo/env && \
 		rustup target add $(MEM_AGENT_TARGET) && \
 		cd /workspace/.local/mem-agent && \
+		if git apply --check /workspace/scripts/patches/mem-agent-eviction-batch-pages.patch 2>/dev/null; then \
+			git apply /workspace/scripts/patches/mem-agent-eviction-batch-pages.patch && \
+			echo 'applied mem-agent eviction batch pages patch'; \
+		elif git apply --reverse --check /workspace/scripts/patches/mem-agent-eviction-batch-pages.patch 2>/dev/null; then \
+			echo 'mem-agent eviction batch pages patch already applied'; \
+		else \
+			echo 'ERROR: mem-agent eviction batch pages patch does not apply cleanly' >&2; \
+			exit 1; \
+		fi && \
 		cargo build --release --target $(MEM_AGENT_TARGET) --bin mem-agent-srv && \
 		install -m 0755 target/$(MEM_AGENT_TARGET)/release/mem-agent-srv /workspace/$(MEM_AGENT_BIN))
 

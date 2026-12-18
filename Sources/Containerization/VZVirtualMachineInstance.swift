@@ -337,6 +337,10 @@ extension VZVirtualMachineInstance: VirtualMachineInstance {
         }
     }
 
+    public var supportsBlockHotplug: Bool {
+        self.scsi != nil
+    }
+
     public var hasMemoryBalloon: Bool {
         self.balloon != nil
     }
@@ -564,11 +568,9 @@ extension VZVirtualMachineInstance.Configuration {
         config.memorySize = (self.memoryInBytes + mib - 1) & ~(mib - 1)
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-        // A balloon lets the host take back memory the guest has stopped using.
-        // Nothing else can: the guest has no way to report a page it has freed,
-        // so without one those pages stay with the machine until the host runs
-        // short and compresses them as it would any cold memory, keeping pages
-        // the guest would have given up for nothing.
+        // The virtio balloon reports freed guest pages back to the host via
+        // free page reporting (VIRTIO_BALLOON_F_REPORTING), releasing whole
+        // host pages automatically as the guest frees or reclaims them.
         var hasBalloon = false
         var balloonPageSize: UInt64 = 0
         if #available(macOS 27, *), let balloon = balloon as? VZVirtioBalloon {
@@ -660,6 +662,22 @@ extension VZVirtualMachineInstance.Configuration {
         // A host_page_size already on the command line is left as it is.
         if hasBalloon, !kernel.commandLine.kernelArgs.contains(where: { $0.hasPrefix("virtio_balloon.host_page_size=") }) {
             kernel.commandLine.kernelArgs.append("virtio_balloon.host_page_size=\(balloonPageSize)")
+        }
+
+        // mem-agent defaults compact_order to 9 (2 MiB, matching Linux's
+        // default page_reporting_order). When the balloon reports free pages in
+        // host-page-sized blocks (kernel/patches/0005), align compaction to the
+        // same order so free pages smaller than a host page coalesce into
+        // reportable blocks, leaving an explicit caller setting intact.
+        if hasBalloon,
+            balloonPageSize > 4096,
+            kernel.commandLine.initArgs.contains("--mem-agent"),
+            !kernel.commandLine.initArgs.contains(where: {
+                $0.hasPrefix("--mem-agent-arg=--compact-order=") || $0 == "--mem-agent-arg=--compact-order"
+            })
+        {
+            let compactOrder = (balloonPageSize / 4096).trailingZeroBitCount
+            kernel.commandLine.initArgs.append("--mem-agent-arg=--compact-order=\(compactOrder)")
         }
 
         let loader = VZLinuxBootLoader(kernelURL: kernel.path)

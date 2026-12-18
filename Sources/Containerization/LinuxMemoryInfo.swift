@@ -32,13 +32,32 @@ public struct LinuxMemoryInfo: Sendable, Equatable {
     /// `Balloon`, what balloon drivers hold, or nil when the kernel does not
     /// print it.
     public var balloonBytes: UInt64?
+    /// `SwapTotal`, total swap space configured in the guest.
+    public var swapTotalBytes: UInt64
+    /// `SwapFree`, unused swap space in the guest.
+    public var swapFreeBytes: UInt64
+    /// `SwapCached`, memory that was swapped out and read back into RAM while
+    /// retaining its swap slot.
+    public var swapCachedBytes: UInt64
 
-    public init(totalBytes: UInt64, freeBytes: UInt64, availableBytes: UInt64, committedBytes: UInt64, balloonBytes: UInt64?) {
+    public init(
+        totalBytes: UInt64,
+        freeBytes: UInt64,
+        availableBytes: UInt64,
+        committedBytes: UInt64,
+        balloonBytes: UInt64?,
+        swapTotalBytes: UInt64 = 0,
+        swapFreeBytes: UInt64 = 0,
+        swapCachedBytes: UInt64 = 0
+    ) {
         self.totalBytes = totalBytes
         self.freeBytes = freeBytes
         self.availableBytes = availableBytes
         self.committedBytes = committedBytes
         self.balloonBytes = balloonBytes
+        self.swapTotalBytes = swapTotalBytes
+        self.swapFreeBytes = swapFreeBytes
+        self.swapCachedBytes = swapCachedBytes
     }
 
     /// Read the figures from the text of `/proc/meminfo`.
@@ -55,7 +74,10 @@ public struct LinuxMemoryInfo: Sendable, Equatable {
             freeBytes: try field("MemFree"),
             availableBytes: try field("MemAvailable"),
             committedBytes: try field("Committed_AS"),
-            balloonBytes: fields["Balloon"]
+            balloonBytes: fields["Balloon"],
+            swapTotalBytes: fields["SwapTotal"] ?? 0,
+            swapFreeBytes: fields["SwapFree"] ?? 0,
+            swapCachedBytes: fields["SwapCached"] ?? 0
         )
     }
 
