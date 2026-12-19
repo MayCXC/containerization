@@ -1944,7 +1944,10 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
 
         let info: LinuxMemoryInfo
         do {
-            info = try LinuxMemoryInfo(meminfo: String(contentsOfFile: "/proc/meminfo", encoding: .utf8))
+            guard let meminfo = PosixFile.readUTF8(path: "/proc/meminfo") else {
+                throw POSIXError(.ENOENT)
+            }
+            info = try LinuxMemoryInfo(meminfo: meminfo)
         } catch {
             log.error(
                 "memoryInfo",

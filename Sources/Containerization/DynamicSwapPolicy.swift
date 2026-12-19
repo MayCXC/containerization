@@ -126,6 +126,30 @@ public struct DynamicSwapPolicy: Sendable, Equatable {
         return quotient * 100 + (remainder * 100) / denominator
     }
 
+    /// Memory and swap usage of a single container whose cgroup `memory.max`
+    /// is smaller than the VM's RAM while its `memory.swap.max` permits swap.
+    public struct ContainerMemorySample: Sendable, Equatable {
+        public var memoryLimitBytes: UInt64
+        public var memoryUsageBytes: UInt64
+        public var inactiveFileBytes: UInt64
+        public var swapUsageBytes: UInt64
+        public var swapLimitBytes: UInt64
+
+        public init(
+            memoryLimitBytes: UInt64,
+            memoryUsageBytes: UInt64,
+            inactiveFileBytes: UInt64,
+            swapUsageBytes: UInt64,
+            swapLimitBytes: UInt64
+        ) {
+            self.memoryLimitBytes = memoryLimitBytes
+            self.memoryUsageBytes = memoryUsageBytes
+            self.inactiveFileBytes = inactiveFileBytes
+            self.swapUsageBytes = swapUsageBytes
+            self.swapLimitBytes = swapLimitBytes
+        }
+    }
+
     /// Signed byte adjustment requested by `info`, or 0 while within the
     /// `[lowerFreeLimit, upperFreeLimit]` band (`memory_target` in Swapspace).
     public func memoryTarget(_ info: LinuxMemoryInfo) -> Int64 {
@@ -134,6 +158,83 @@ public struct DynamicSwapPolicy: Sendable, Equatable {
             return idealSwapDelta(total: spaceTotal(info), free: spaceFree(info))
         }
         return 0
+    }
+
+    /// Signed byte adjustment requested by one constrained container using the
+    /// same Swapspace `percentFree` and `idealSwapDelta` thresholds against the
+    /// container's own `memory.max` and `memory.swap.max` pool, or nil when the
+    /// container is not constrained below VM RAM or cannot use swap.
+    public func containerMemoryTarget(
+        _ sample: ContainerMemorySample,
+        vmMemoryTotalBytes: UInt64,
+        vmSwapTotalBytes: UInt64
+    ) -> Int64? {
+        guard
+            sample.memoryLimitBytes > 0,
+            sample.memoryLimitBytes < vmMemoryTotalBytes,
+            sample.swapLimitBytes > 0
+        else {
+            return nil
+        }
+
+        let workingSet =
+            sample.memoryUsageBytes > sample.inactiveFileBytes
+            ? sample.memoryUsageBytes - sample.inactiveFileBytes
+            : 0
+        let ramFree =
+            sample.memoryLimitBytes > workingSet
+            ? sample.memoryLimitBytes - workingSet
+            : 0
+        let swapPool =
+            sample.swapLimitBytes == UInt64.max
+            ? vmSwapTotalBytes
+            : min(sample.swapLimitBytes, vmSwapTotalBytes)
+        let swapFree =
+            swapPool > sample.swapUsageBytes
+            ? swapPool - sample.swapUsageBytes
+            : 0
+        let total = sample.memoryLimitBytes &+ swapPool
+        let free = ramFree &+ swapFree
+        let denom = total / 100
+        let pct = denom > 0 ? Int(min(100, free / denom)) : 0
+
+        if pct < lowerFreeLimit {
+            let delta = idealSwapDelta(total: total, free: free)
+            guard delta > 0 else {
+                return 0
+            }
+            if sample.swapLimitBytes == UInt64.max {
+                return delta
+            }
+            let remainingBudget =
+                sample.swapLimitBytes > swapPool
+                ? sample.swapLimitBytes - swapPool
+                : 0
+            return min(delta, Int64(clamping: remainingBudget))
+        }
+        if pct > upperFreeLimit {
+            return idealSwapDelta(total: total, free: free)
+        }
+        return 0
+    }
+
+    /// Combined swap adjustment across the VM pool and any constrained
+    /// containers. Taking the maximum across pools allocates for the largest
+    /// positive demand, holds steady if any pool is in its deadband, and
+    /// retires only up to the smallest surplus across every pool so swapoff
+    /// never shrinks swap below what a constrained container still needs.
+    public func memoryTarget(_ info: LinuxMemoryInfo, containers: [ContainerMemorySample]) -> Int64 {
+        var target = memoryTarget(info)
+        for sample in containers {
+            if let containerTarget = containerMemoryTarget(
+                sample,
+                vmMemoryTotalBytes: info.totalBytes,
+                vmSwapTotalBytes: info.swapTotalBytes
+            ) {
+                target = max(target, containerTarget)
+            }
+        }
+        return target
     }
 
     /// Linux `SWAP_FLAG_PREFER` priority for `slot`, descending from
@@ -220,9 +321,14 @@ public struct DynamicSwapState: Sendable, Equatable {
         quanta.reduce(0) { $0 &+ $1.sizeBytes }
     }
 
-    /// Evaluate `info` at `now` and return the next action, if any.
-    public mutating func step(info: LinuxMemoryInfo, at now: ContinuousClock.Instant) -> Action {
-        let req = policy.memoryTarget(info)
+    /// Evaluate `info` (and any constrained container memory samples) at `now`
+    /// and return the next action, if any.
+    public mutating func step(
+        info: LinuxMemoryInfo,
+        containers: [DynamicSwapPolicy.ContainerMemorySample] = [],
+        at now: ContinuousClock.Instant
+    ) -> Action {
+        let req = policy.memoryTarget(info, containers: containers)
         let timedOut = stateDeadline.map { now >= $0 } ?? false
 
         if req > 0 && phase != .diet {
@@ -411,6 +517,7 @@ public actor DynamicSwapController {
     /// Run the swap management loop until the enclosing task is cancelled.
     public func run(
         memoryInfo: @Sendable () async throws -> LinuxMemoryInfo,
+        containerMemorySamples: (@Sendable () async throws -> [DynamicSwapPolicy.ContainerMemorySample])? = nil,
         hotplug: @Sendable (Mount, String) async throws -> AttachedFilesystem,
         enableSwap: @Sendable (AttachedFilesystem, Int32) async throws -> Void,
         disableSwap: @Sendable (AttachedFilesystem) async throws -> Void,
@@ -439,8 +546,15 @@ public actor DynamicSwapController {
             }
             lastInfo = info
 
+            let containers: [DynamicSwapPolicy.ContainerMemorySample]
+            if let containerMemorySamples {
+                containers = (try? await containerMemorySamples()) ?? []
+            } else {
+                containers = []
+            }
+
             let now = ContinuousClock.now
-            let action = state.step(info: info, at: now)
+            let action = state.step(info: info, containers: containers, at: now)
             switch action {
             case .none:
                 break

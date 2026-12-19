@@ -27,17 +27,25 @@ import Musl
 import Glibc
 #endif
 
-/// Background guest memory reduction loop implementing Microsoft WSL's
-/// `RunMemoryReduction` gradual mode (`/sys/fs/cgroup/memory.reclaim` with
-/// `swappiness=0`, PSI and refault driven adaptive working-set floor, plus
-/// compaction on reclaim or free-memory growth):
+/// Background guest container memory reduction loop implementing gradual
+/// `swappiness=0` proactive reclaim (`/sys/fs/cgroup/container/memory.reclaim`)
+/// guarded by container-scoped PSI and `workingset_refault_file` adaptive
+/// working-set protection, following Microsoft WSL's `RunMemoryReduction`:
 /// https://github.com/microsoft/WSL/blob/main/src/linux/init/util.cpp
 /// https://github.com/microsoft/WSL/pull/41096
 /// https://github.com/microsoft/WSL/pull/40778
 /// https://github.com/microsoft/WSL/pull/40779
+///
+/// Targeting `/sys/fs/cgroup/container` keeps container cold page cache and
+/// memcg-aware `SReclaimable` slab (`dentry`, `ext4_inode_cache`, `fuse_inode`)
+/// bounded without reclaiming the root or `/vminitd` cgroups or letting
+/// non-container page faults trip the refault brake. Free-memory compaction is
+/// owned exclusively by Kata's `mem-agent` at the host page order.
 enum MemoryReducer {
-    private static let reclaimPath = "/sys/fs/cgroup/memory.reclaim"
-    private static let compactPath = "/proc/sys/vm/compact_memory"
+    private static let rootReclaimPath = "/sys/fs/cgroup/memory.reclaim"
+    private static let containerReclaimPath = "/sys/fs/cgroup/container/memory.reclaim"
+    private static let containerMemoryStatPath = "/sys/fs/cgroup/container/memory.stat"
+    private static let containerPressurePath = "/sys/fs/cgroup/container/memory.pressure"
 
     static func start(policy: MemoryReductionPolicy = .init(), log: Logger) {
         let thread = Thread {
@@ -51,10 +59,12 @@ enum MemoryReducer {
             log.warning("memory reducer failed to set SCHED_IDLE", metadata: ["errno": "\(errno)"])
         }
 
-        guard access(reclaimPath, W_OK) == 0 else {
+        // Verify kernel support for cgroup v2 memory.reclaim once at startup;
+        // `/sys/fs/cgroup/container` is created when the first container starts.
+        guard access(rootReclaimPath, W_OK) == 0 else {
             log.warning(
                 "memory reducer disabled: cgroup memory.reclaim is not writable",
-                metadata: ["path": "\(reclaimPath)", "errno": "\(errno)"]
+                metadata: ["path": "\(rootReclaimPath)", "errno": "\(errno)"]
             )
             return
         }
@@ -64,6 +74,7 @@ enum MemoryReducer {
         log.info(
             "started memory reducer",
             metadata: [
+                "target": "\(containerReclaimPath)",
                 "poll_secs": "\(pollSeconds)",
                 "floor_base_bytes": "\(state.floorBytes)",
                 "floor_max_bytes": "\(state.floorMaxBytes)",
@@ -73,66 +84,52 @@ enum MemoryReducer {
         while true {
             sleep(pollSeconds)
 
+            guard access(containerReclaimPath, W_OK) == 0 else {
+                continue
+            }
             guard let cpu = readCpuBusyIdle() else {
                 continue
             }
+            let stat = readContainerMemoryStat()
             let sample = MemoryReductionState.Sample(
                 cpuBusy: cpu.busy,
                 cpuIdle: cpu.idle,
-                reclaimableCacheBytes: readReclaimableCacheBytes(),
-                freeMemoryBytes: readFreeMemoryBytes(),
-                memoryPressureAvg10: readMemoryPressureAvg10(),
-                fileRefaults: readFileRefaults()
+                reclaimableCacheBytes: stat?.reclaimableCacheBytes,
+                memoryPressureAvg10: readContainerMemoryPressureAvg10(),
+                fileRefaults: stat?.fileRefaults
             )
             let decision = state.step(sample)
 
-            var reclaimed = false
             if let bytes = decision.reclaimBytes {
-                reclaimed = requestReclaim(bytes: bytes, log: log)
-                state.recordPostReclaimRefaults(readFileRefaults())
-            }
-
-            var memoryOperation = reclaimed
-            if reclaimed || decision.shouldCompactOnFreeGrowth {
-                let freeBeforeCompact = readFreeMemoryBytes() ?? sample.freeMemoryBytes
-                if writeCompactMemory(log: log) {
-                    state.recordCompaction(freeMemoryBytes: freeBeforeCompact)
-                    memoryOperation = true
+                if requestReclaim(bytes: bytes, log: log) {
+                    state.recordPostReclaimRefaults(readContainerMemoryStat()?.fileRefaults)
+                    if let postCpu = readCpuBusyIdle() {
+                        state.recordPostOperationCpu(busy: postCpu.busy, idle: postCpu.idle)
+                    }
                 }
-            }
-
-            if memoryOperation, let postCpu = readCpuBusyIdle() {
-                state.recordPostOperationCpu(busy: postCpu.busy, idle: postCpu.idle)
             }
         }
     }
 
     private static func readCpuBusyIdle() -> (busy: UInt64, idle: UInt64)? {
-        guard let text = try? String(contentsOfFile: "/proc/stat", encoding: .utf8) else {
+        guard let text = PosixFile.readUTF8(path: "/proc/stat") else {
             return nil
         }
         return MemoryReductionPolicy.parseCpuBusyIdle(stat: text)
     }
 
-    private static func readReclaimableCacheBytes() -> UInt64? {
-        guard let text = try? String(contentsOfFile: "/proc/meminfo", encoding: .utf8) else {
+    private static func readContainerMemoryStat() -> (reclaimableCacheBytes: UInt64, fileRefaults: UInt64)? {
+        guard let text = PosixFile.readUTF8(path: containerMemoryStatPath) else {
             return nil
         }
-        return MemoryReductionPolicy.parseReclaimableCacheBytes(meminfo: text)
+        return MemoryReductionPolicy.parseContainerMemoryStat(text)
     }
 
-    private static func readMemoryPressureAvg10() -> Double? {
-        guard let text = try? String(contentsOfFile: "/proc/pressure/memory", encoding: .utf8) else {
+    private static func readContainerMemoryPressureAvg10() -> Double? {
+        guard let text = PosixFile.readUTF8(path: containerPressurePath) else {
             return nil
         }
         return MemoryReductionPolicy.parseMemoryPressureAvg10(pressure: text)
-    }
-
-    private static func readFileRefaults() -> UInt64? {
-        guard let text = try? String(contentsOfFile: "/proc/vmstat", encoding: .utf8) else {
-            return nil
-        }
-        return MemoryReductionPolicy.parseFileRefaults(vmstat: text)
     }
 
     private static func readTotalMemoryBytes() -> UInt64? {
@@ -143,18 +140,12 @@ enum MemoryReducer {
         return UInt64(info.totalram) * UInt64(info.mem_unit)
     }
 
-    private static func readFreeMemoryBytes() -> UInt64? {
-        var info = sysinfo()
-        guard sysinfo(&info) == 0 else {
-            return nil
-        }
-        return UInt64(info.freeram) * UInt64(info.mem_unit)
-    }
-
     private static func requestReclaim(bytes: UInt64, log: Logger) -> Bool {
-        let fd = open(reclaimPath, O_WRONLY | O_CLOEXEC)
+        let fd = open(containerReclaimPath, O_WRONLY | O_CLOEXEC)
         guard fd >= 0 else {
-            log.error("memory reducer open failed", metadata: ["path": "\(reclaimPath)", "errno": "\(errno)"])
+            if errno != ENOENT {
+                log.error("memory reducer open failed", metadata: ["path": "\(containerReclaimPath)", "errno": "\(errno)"])
+            }
             return false
         }
         defer { close(fd) }
@@ -173,28 +164,9 @@ enum MemoryReducer {
         }
         log.error(
             "memory reducer write failed",
-            metadata: ["path": "\(reclaimPath)", "request": "\(request)", "errno": "\(errno)"]
+            metadata: ["path": "\(containerReclaimPath)", "request": "\(request)", "errno": "\(errno)"]
         )
         return false
-    }
-
-    private static func writeCompactMemory(log: Logger) -> Bool {
-        let fd = open(compactPath, O_WRONLY | O_CLOEXEC)
-        guard fd >= 0 else {
-            log.error("memory reducer compact open failed", metadata: ["path": "\(compactPath)", "errno": "\(errno)"])
-            return false
-        }
-        defer { close(fd) }
-
-        let payload = "1\n"
-        let written = payload.withCString { ptr in
-            write(fd, ptr, strlen(ptr))
-        }
-        guard written == payload.utf8.count else {
-            log.error("memory reducer compact write failed", metadata: ["errno": "\(errno)"])
-            return false
-        }
-        return true
     }
 }
 

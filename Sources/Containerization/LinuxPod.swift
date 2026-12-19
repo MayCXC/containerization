@@ -320,6 +320,10 @@ public final class LinuxPod: Sendable {
     // Ports we request the guest to allocate for unix socket relays from
     // the host.
     private let guestVsockPorts: Atomic<UInt32>
+    // Started containers whose local `memory.max` is strictly smaller than the
+    // pod's usable VM RAM while allowing swap, tracked outside `state` so the
+    // dynamic swap loop can read them without contending on `state` during stop.
+    private let constrainedSwapContainers: Mutex<Set<String>> = Mutex([])
 
     // Where the blocking reads and writes of a file transfer run.
     private let copyQueue = DispatchQueue(label: "com.apple.containerization.copy")
@@ -1497,11 +1501,32 @@ extension LinuxPod {
                 var dynamicSwap: (controller: DynamicSwapController, task: Task<Void, Never>)?
                 if let swapConfig = self.config.dynamicSwap {
                     let controller = DynamicSwapController(configuration: swapConfig, logger: self.logger)
-                    let task = Task {
+                    let task = Task { [self] in
                         await controller.run(
                             memoryInfo: {
                                 try await vm.withAgent { agent in
                                     try await agent.memoryInfo()
+                                }
+                            },
+                            containerMemorySamples: {
+                                let ids = self.constrainedSwapContainers.withLock { Array($0) }
+                                guard !ids.isEmpty else {
+                                    return []
+                                }
+                                let stats = try await vm.withAgent { agent in
+                                    try await agent.containerStatistics(containerIDs: ids, categories: [.memory])
+                                }
+                                return stats.compactMap { entry in
+                                    guard let mem = entry.memory else {
+                                        return nil
+                                    }
+                                    return DynamicSwapPolicy.ContainerMemorySample(
+                                        memoryLimitBytes: mem.limitBytes,
+                                        memoryUsageBytes: mem.usageBytes,
+                                        inactiveFileBytes: mem.inactiveFile,
+                                        swapUsageBytes: mem.swapUsageBytes,
+                                        swapLimitBytes: mem.swapLimitBytes
+                                    )
                                 }
                             },
                             hotplug: { mount, ownerID in
@@ -1722,6 +1747,9 @@ extension LinuxPod {
                 container.process = process
                 container.state = .started
                 state.containers[containerID] = container
+                if self.isConstrainedSwapContainer(container.config) {
+                    self.constrainedSwapContainers.withLock { _ = $0.insert(containerID) }
+                }
             } catch {
                 // What the guest made of a start that failed is taken back
                 // out of it, since the guest takes a start of a container it
@@ -1798,6 +1826,7 @@ extension LinuxPod {
                 container.rootfsMounted = false
                 container.state = .stopped
                 state.containers[containerID] = container
+                self.constrainedSwapContainers.withLock { _ = $0.remove(containerID) }
                 return
             }
 
@@ -1868,10 +1897,12 @@ extension LinuxPod {
             if let firstError {
                 container.state = .errored
                 state.containers[containerID] = container
+                self.constrainedSwapContainers.withLock { _ = $0.remove(containerID) }
                 throw firstError
             }
             container.state = .stopped
             state.containers[containerID] = container
+            self.constrainedSwapContainers.withLock { _ = $0.remove(containerID) }
         }
     }
 
@@ -1994,6 +2025,7 @@ extension LinuxPod {
             var firstError: (any Error)?
 
             do {
+                self.constrainedSwapContainers.withLock { $0.removeAll() }
                 createdState.balloon?.task.cancel()
                 if let dynamicSwap = createdState.dynamicSwap {
                     dynamicSwap.task.cancel()
@@ -2284,6 +2316,19 @@ extension LinuxPod {
     /// outcome of its first. `_delete` leaves out the process's own callback,
     /// which takes the lock the caller holds. Returns the first failure.
     /// https://github.com/apple/containerization/blob/main/Sources/Containerization/LinuxContainer.swift
+    /// True when `config` bounds a container's RAM strictly below the pod VM's
+    /// usable guest memory while permitting swap, so `DynamicSwapController`
+    /// must track its cgroup headroom alongside VM-wide `/proc/meminfo`.
+    private func isConstrainedSwapContainer(_ config: ContainerConfiguration) -> Bool {
+        let vmUsable =
+            self.vm.memoryInBytes > VMResources.guestMemoryOverhead
+            ? self.vm.memoryInBytes - VMResources.guestMemoryOverhead
+            : self.vm.memoryInBytes
+        return config.memoryInBytes > 0
+            && config.memoryInBytes < vmUsable
+            && (config.swapInBytes ?? 1) > 0
+    }
+
     private func deleteVendedProcesses(of container: inout PodContainer, id: String) async -> (any Error)? {
         var firstError: (any Error)?
         for process in container.vendedProcesses.values {

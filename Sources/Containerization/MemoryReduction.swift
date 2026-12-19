@@ -16,34 +16,36 @@
 
 import Foundation
 
-/// Guest-side gradual cache and reclaimable slab reduction policy following
-/// Microsoft WSL's `RunMemoryReduction` (`memory.reclaim` with `swappiness=0`
-/// driven by memory PSI and `workingset_refault_file` adaptive working-set
-/// protection):
+/// Guest-side gradual container file cache and reclaimable slab reduction
+/// policy targeting the `/container` cgroup subtree with `swappiness=0`,
+/// following Microsoft WSL's `RunMemoryReduction` gradual mode (PSI and
+/// `workingset_refault_file` adaptive working-set protection):
 /// https://github.com/microsoft/WSL/blob/main/src/linux/init/util.cpp
 /// https://github.com/microsoft/WSL/pull/41096
 /// https://github.com/microsoft/WSL/pull/40778
 /// https://github.com/microsoft/WSL/pull/40779
 ///
-/// Linux's `/sys/fs/cgroup/memory.reclaim` with `swappiness=0` invokes both
-/// MGLRU file reclaim and `shrink_slab()` across memcg-aware shrinkers
-/// (including `dentry`, `ext4_inode_cache`, and `fuse_inode`) without swapping
-/// anonymous pages, covering the reclaimable kernel slab that MGLRU's
-/// `/sys/kernel/debug/lru_gen` eviction command does not shrink.
+/// Linux's `/sys/fs/cgroup/container/memory.reclaim` with `swappiness=0`
+/// invokes both MGLRU file reclaim and `shrink_slab()` across memcg-aware
+/// shrinkers (including `dentry`, `ext4_inode_cache`, and `fuse_inode`) within
+/// the container hierarchy without swapping anonymous pages or reclaiming the
+/// root or `/vminitd` cgroups. Free-memory compaction stays exclusively under
+/// Kata's `mem-agent` at the balloon host page order.
 public struct MemoryReductionPolicy: Sendable, Equatable {
     /// Interval between samples (`c_pollInterval`).
     public var pollInterval: Duration = .seconds(10)
     /// Per-mille aggregate non-idle CPU busy threshold for an idle interval
     /// (`c_busyThresholdPerMille = 5`, i.e. 0.5%).
     public var busyThresholdPerMille: UInt64 = 5
-    /// Reclaim only while `/proc/pressure/memory` `some avg10` is strictly below
-    /// this percentage (`c_pressureReclaimMax`).
+    /// Reclaim only while container `memory.pressure` `some avg10` is strictly
+    /// below this percentage (`c_pressureReclaimMax`).
     public var pressureReclaimMax: Double = 1.0
     /// Raise the working-set floor and back off once `some avg10` reaches or
     /// exceeds this percentage (`c_pressureBackoffMin`).
     public var pressureBackoffMin: Double = 5.0
-    /// Raise the working-set floor and back off if `workingset_refault_file`
-    /// grows by at least this many pages in one interval (`c_refaultBackoffPages`).
+    /// Raise the working-set floor and back off if container
+    /// `workingset_refault_file` grows by at least this many pages in one
+    /// interval (`c_refaultBackoffPages`).
     public var refaultBackoffPages: UInt64 = 10_000
     /// Minimum reclaimable cache and slab retained (`c_floorBaseBytes`).
     public var floorBaseBytes: UInt64 = 128 * 1024 * 1024
@@ -66,9 +68,6 @@ public struct MemoryReductionPolicy: Sendable, Equatable {
     /// Maximum bytes reclaimed in one interval while the guest CPU is busy
     /// (`c_gradualStepBusyBytes`). Idle intervals drain the full excess.
     public var busyStepBytes: UInt64 = 256 * 1024 * 1024
-    /// Free-memory growth since the last compaction that triggers a new
-    /// compaction even without a reclaim (`c_compactFreeGrowthBytes`).
-    public var compactFreeGrowthBytes: UInt64 = 256 * 1024 * 1024
 
     public init() {}
 
@@ -112,21 +111,47 @@ public struct MemoryReductionPolicy: Sendable, Equatable {
         )
     }
 
-    /// Reclaimable file page cache plus reclaimable kernel slab from
-    /// `/proc/meminfo`: `Active(file) + Inactive(file) + SReclaimable`, in bytes.
-    public static func parseReclaimableCacheBytes(meminfo: String) -> UInt64? {
-        let fields = LinuxMemoryInfo.fields(meminfo: meminfo)
-        guard
-            let activeFile = fields["Active(file)"],
-            let inactiveFile = fields["Inactive(file)"],
-            let sReclaimable = fields["SReclaimable"]
-        else {
+    /// Parse container-scoped reclaimable file page cache plus reclaimable
+    /// kernel slab (`active_file + inactive_file + slab_reclaimable`, in bytes)
+    /// and cumulative `workingset_refault_file` (in pages) from cgroup v2
+    /// `memory.stat` (`/sys/fs/cgroup/container/memory.stat`).
+    public static func parseContainerMemoryStat(
+        _ stat: String
+    ) -> (reclaimableCacheBytes: UInt64, fileRefaults: UInt64)? {
+        var activeFile: UInt64?
+        var inactiveFile: UInt64?
+        var slabReclaimable: UInt64?
+        var fileRefaults: UInt64 = 0
+
+        for line in stat.split(separator: "\n") {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard fields.count >= 2, let value = UInt64(fields[1]) else {
+                continue
+            }
+            switch fields[0] {
+            case "active_file":
+                activeFile = value
+            case "inactive_file":
+                inactiveFile = value
+            case "slab_reclaimable":
+                slabReclaimable = value
+            case "workingset_refault_file":
+                fileRefaults = value
+            default:
+                break
+            }
+        }
+
+        guard let activeFile, let inactiveFile, let slabReclaimable else {
             return nil
         }
-        return activeFile &+ inactiveFile &+ sReclaimable
+        return (
+            reclaimableCacheBytes: activeFile &+ inactiveFile &+ slabReclaimable,
+            fileRefaults: fileRefaults
+        )
     }
 
-    /// Parse `some avg10` from `/proc/pressure/memory`.
+    /// Parse `some avg10` from cgroup v2 `memory.pressure` (or `/proc/pressure/memory`).
     public static func parseMemoryPressureAvg10(pressure: String) -> Double? {
         guard let firstLine = pressure.split(separator: "\n").first else {
             return nil
@@ -138,27 +163,15 @@ public struct MemoryReductionPolicy: Sendable, Equatable {
         }
         return nil
     }
-
-    /// Parse cumulative `workingset_refault_file` pages from `/proc/vmstat`.
-    public static func parseFileRefaults(vmstat: String) -> UInt64? {
-        for line in vmstat.split(separator: "\n") {
-            let fields = line.split(whereSeparator: \.isWhitespace)
-            if fields.count >= 2, fields[0] == "workingset_refault_file" {
-                return UInt64(fields[1])
-            }
-        }
-        return nil
-    }
 }
 
-/// Pure state machine implementing Microsoft WSL's gradual PSI and refault
-/// driven memory reduction and compaction triggers across polling intervals.
+/// Pure state machine implementing gradual PSI and refault driven container
+/// memory reduction across polling intervals.
 public struct MemoryReductionState: Sendable, Equatable {
     public struct Sample: Sendable, Equatable {
         public var cpuBusy: UInt64
         public var cpuIdle: UInt64
         public var reclaimableCacheBytes: UInt64?
-        public var freeMemoryBytes: UInt64?
         public var memoryPressureAvg10: Double?
         public var fileRefaults: UInt64?
 
@@ -166,30 +179,24 @@ public struct MemoryReductionState: Sendable, Equatable {
             cpuBusy: UInt64,
             cpuIdle: UInt64,
             reclaimableCacheBytes: UInt64?,
-            freeMemoryBytes: UInt64?,
             memoryPressureAvg10: Double?,
             fileRefaults: UInt64?
         ) {
             self.cpuBusy = cpuBusy
             self.cpuIdle = cpuIdle
             self.reclaimableCacheBytes = reclaimableCacheBytes
-            self.freeMemoryBytes = freeMemoryBytes
             self.memoryPressureAvg10 = memoryPressureAvg10
             self.fileRefaults = fileRefaults
         }
     }
 
     public struct Decision: Sendable, Equatable {
-        /// Bytes to write to `/sys/fs/cgroup/memory.reclaim` with `swappiness=0`,
-        /// or nil when no reclaim should run this tick.
+        /// Bytes to write to `/sys/fs/cgroup/container/memory.reclaim` with
+        /// `swappiness=0`, or nil when no reclaim should run this tick.
         public var reclaimBytes: UInt64?
-        /// Whether compaction should run after this tick (given whether the
-        /// reclaim succeeded).
-        public var shouldCompactOnFreeGrowth: Bool
 
-        public init(reclaimBytes: UInt64?, shouldCompactOnFreeGrowth: Bool) {
+        public init(reclaimBytes: UInt64?) {
             self.reclaimBytes = reclaimBytes
-            self.shouldCompactOnFreeGrowth = shouldCompactOnFreeGrowth
         }
     }
 
@@ -197,7 +204,6 @@ public struct MemoryReductionState: Sendable, Equatable {
     public private(set) var floorBytes: UInt64
     public let floorMaxBytes: UInt64
     public private(set) var calmStreak: Int = 0
-    public private(set) var freeAtLastCompaction: UInt64 = 0
 
     private var previousCpuBusy: UInt64 = 0
     private var previousCpuIdle: UInt64 = 0
@@ -211,14 +217,14 @@ public struct MemoryReductionState: Sendable, Equatable {
     }
 
     /// Advance the state machine by one polling interval and decide whether to
-    /// reclaim cache and slab and whether free-memory growth warrants compaction.
+    /// reclaim container file cache and slab.
     public mutating func step(_ sample: Sample) -> Decision {
         if !havePreviousSample {
             previousCpuBusy = sample.cpuBusy
             previousCpuIdle = sample.cpuIdle
             havePreviousSample = true
             previousRefaults = sample.fileRefaults
-            return Decision(reclaimBytes: nil, shouldCompactOnFreeGrowth: false)
+            return Decision(reclaimBytes: nil)
         }
 
         // Guard against non-monotonic CPU counters by resampling.
@@ -227,7 +233,7 @@ public struct MemoryReductionState: Sendable, Equatable {
             previousCpuIdle = sample.cpuIdle
             previousRefaults = sample.fileRefaults
             calmStreak = 0
-            return Decision(reclaimBytes: nil, shouldCompactOnFreeGrowth: false)
+            return Decision(reclaimBytes: nil)
         }
 
         let busyDelta = sample.cpuBusy - previousCpuBusy
@@ -291,20 +297,7 @@ public struct MemoryReductionState: Sendable, Equatable {
             }
         }
 
-        var compactOnFreeGrowth = false
-        if let free = sample.freeMemoryBytes {
-            if free > freeAtLastCompaction.addingReportingOverflow(policy.compactFreeGrowthBytes).partialValue,
-                free >= freeAtLastCompaction,
-                free - freeAtLastCompaction > policy.compactFreeGrowthBytes
-            {
-                compactOnFreeGrowth = true
-            }
-            if free < freeAtLastCompaction {
-                freeAtLastCompaction = free
-            }
-        }
-
-        return Decision(reclaimBytes: reclaimBytes, shouldCompactOnFreeGrowth: compactOnFreeGrowth)
+        return Decision(reclaimBytes: reclaimBytes)
     }
 
     /// Update the refault baseline immediately after a reclaim write so the
@@ -315,15 +308,8 @@ public struct MemoryReductionState: Sendable, Equatable {
         }
     }
 
-    /// Record the free memory level observed after a successful compaction.
-    public mutating func recordCompaction(freeMemoryBytes: UInt64?) {
-        if let freeMemoryBytes {
-            freeAtLastCompaction = freeMemoryBytes
-        }
-    }
-
-    /// Reset CPU counters after a reclaim or compaction so the memory
-    /// operation's own CPU work does not keep the next interval from being idle.
+    /// Reset CPU counters after a reclaim so the reclaim's own CPU work does
+    /// not keep the next interval from being idle.
     public mutating func recordPostOperationCpu(busy: UInt64, idle: UInt64) {
         previousCpuBusy = busy
         previousCpuIdle = idle

@@ -1887,10 +1887,13 @@ extension IntegrationSuite {
     }
 
     /// With mem-agent enabled on a 16 KiB host, verifies:
-    /// 1. mem-agent-srv runs in its own `/mem-agent` sibling cgroup with host-page
-    ///    aligned `--compact-order=2` and zero `/vminitd` memory.high warnings;
-    /// 2. MemoryReducer starts and reclaims cold file page cache plus SReclaimable
-    ///    slab via `/sys/fs/cgroup/memory.reclaim` with `swappiness=0`.
+    /// 1. `/vminitd` has no `memory.high` throttle and protects itself with
+    ///    `memory.low` = `VMResources.guestMemoryOverhead`, while mem-agent-srv
+    ///    runs with host-page aligned `--compact-order=2`, `eviction_batch_pages=4096`,
+    ///    and native `--memcg-cgroups` exclusions for `/` and `/vminitd`;
+    /// 2. MemoryReducer targets `/sys/fs/cgroup/container/memory.reclaim` with
+    ///    `swappiness=0` and reclaims container cold file cache and SReclaimable
+    ///    slab without running its own compaction pass.
     func testContainerMemoryAgentSlabAndCgroup() async throws {
         try Self.requireMemoryAgent()
 
@@ -1920,16 +1923,20 @@ extension IntegrationSuite {
                 done
                 ls /tmp/dentries > /dev/null
                 before=$(awk '/^Active\\(file\\):|^Inactive\\(file\\):|^SReclaimable:/ {s+=$2} END {print s}' /proc/meminfo)
+                compact_before=$(awk '/^compact_migrate_scanned / {print $2}' /proc/vmstat)
                 echo "before_kb=$before"
+                echo "compact_before=$compact_before"
                 for t in $(seq 1 35); do
                     now=$(awk '/^Active\\(file\\):|^Inactive\\(file\\):|^SReclaimable:/ {s+=$2} END {print s}' /proc/meminfo)
                     if [ "$((before - now))" -gt 102400 ]; then
                         echo "after_kb=$now"
+                        echo "compact_after=$(awk '/^compact_migrate_scanned / {print $2}' /proc/vmstat)"
                         exit 0
                     fi
                     sleep 1
                 done
                 echo "after_kb=$now"
+                echo "compact_after=$(awk '/^compact_migrate_scanned / {print $2}' /proc/vmstat)"
                 """,
             ]
             config.process.stdout = buffer
@@ -1954,14 +1961,17 @@ extension IntegrationSuite {
                 throw IntegrationError.assert(msg: "expected host-page aligned --compact-order=2 in cmdline: \(out)")
             }
             #endif
-            guard bootLog.contains("cgroup: /mem-agent") else {
-                throw IntegrationError.assert(msg: "expected mem-agent-srv isolated in /mem-agent cgroup")
-            }
             guard bootLog.contains("eviction_batch_pages: 4096") else {
                 throw IntegrationError.assert(msg: "expected mem-agent-srv eviction_batch_pages=4096 for Linux 6.17+")
             }
-            guard bootLog.contains("started memory reducer") else {
-                throw IntegrationError.assert(msg: "expected memory reducer to start beside mem-agent")
+            guard bootLog.contains("\"/vminitd\"") && bootLog.contains("disabled: true") else {
+                throw IntegrationError.assert(msg: "expected mem-agent-srv config to disable /vminitd eviction")
+            }
+            guard bootLog.contains("target: /sys/fs/cgroup/container/memory.reclaim") else {
+                throw IntegrationError.assert(msg: "expected memory reducer targeting /sys/fs/cgroup/container/memory.reclaim")
+            }
+            guard !bootLog.contains("vminitd memory threshold exceeded") else {
+                throw IntegrationError.assert(msg: "unexpected vminitd memory.high threshold warning in boot log")
             }
             guard !bootLog.contains("failed to set SCHED_IDLE") else {
                 throw IntegrationError.assert(msg: "memory reducer failed to set SCHED_IDLE")
@@ -1969,16 +1979,27 @@ extension IntegrationSuite {
 
             var beforeKb: Int64 = 0
             var afterKb: Int64 = 0
+            var compactBefore: Int64 = 0
+            var compactAfter: Int64 = 0
             for line in out.split(separator: "\n") {
                 if line.hasPrefix("before_kb="), let v = Int64(line.dropFirst("before_kb=".count)) {
                     beforeKb = v
                 } else if line.hasPrefix("after_kb="), let v = Int64(line.dropFirst("after_kb=".count)) {
                     afterKb = v
+                } else if line.hasPrefix("compact_before="), let v = Int64(line.dropFirst("compact_before=".count)) {
+                    compactBefore = v
+                } else if line.hasPrefix("compact_after="), let v = Int64(line.dropFirst("compact_after=".count)) {
+                    compactAfter = v
                 }
             }
             guard beforeKb - afterKb > 102_400 else {
                 throw IntegrationError.assert(
                     msg: "expected memory reducer to reclaim > 100 MiB of cache and slab, before=\(beforeKb) kB after=\(afterKb) kB"
+                )
+            }
+            guard compactAfter == compactBefore else {
+                throw IntegrationError.assert(
+                    msg: "expected MemoryReducer not to trigger compaction, compact_migrate_scanned grew from \(compactBefore) to \(compactAfter)"
                 )
             }
         } catch {
