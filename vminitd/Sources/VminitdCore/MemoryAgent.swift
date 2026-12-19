@@ -17,7 +17,6 @@
 #if os(Linux)
 
 import ArgumentParser
-import Cgroup
 import ContainerizationOS
 import Foundation
 import Logging
@@ -46,19 +45,31 @@ public struct MemoryAgentOption: ParsableArguments {
 /// Kata Containers links into its agent:
 /// https://github.com/teawater/mem-agent/blob/e7a785f0/bin/srv/src/main.rs
 ///
-/// mem-agent-srv runs in its own sibling cgroup `/mem-agent` under the root
-/// cgroup so its memory and compaction shell children do not count against
-/// `/vminitd`'s 80 MiB `memory.high` monitor budget.
+/// It shares the agent's `/vminitd` cgroup, as mem-agent shares kata-agent's
+/// process, so it inherits `/vminitd`'s `memory.low` protection. Because
+/// Linux's `/sys/kernel/debug/lru_gen` eviction path bypasses `memory.low`
+/// (`mm/vmscan.c:run_eviction`), mem-agent is instructed via its native
+/// `--memcg-cgroups` flags to skip the root `/` (without subdirs) and
+/// `/vminitd` cgroups so MGLRU eviction targets only container cgroups.
 /// Kata fails its agent when mem-agent cannot start and only logs it when
 /// mem-agent stops later; a separate process cannot tell the two apart, so
 /// every exit is logged as an error and the agent carries on.
 enum MemoryAgentProcess {
     static let path = "/sbin/mem-agent-srv"
-    static let cgroupPath = URL(filePath: "/mem-agent")
 
     /// mem-agent-srv's socket for runtime changes. Its default is under
     /// /var/run, which the guest does not have.
     static let address = "unix:///run/mem-agent.sock"
+
+    /// Native `teawater/mem-agent` per-cgroup exclusions protecting the root
+    /// cgroup (boot-time guest daemon pages) and `/vminitd` from debugfs MGLRU
+    /// eviction while leaving all `/container/...` subtrees enabled:
+    /// https://github.com/teawater/mem-agent/blob/v0.1.0/crates/share/src/option.rs
+    /// https://github.com/teawater/mem-agent/blob/v0.1.0/crates/mem-agent-lib/src/memcg.rs
+    private static let defaultSystemCgroupExclusions: [(path: String, flagValue: String)] = [
+        ("/", "path=/,no-subdir=true,disabled=true"),
+        ("/vminitd", "path=/vminitd,disabled=true"),
+    ]
 
     static func start(_ option: MemoryAgentOption, logLevel: Logger.Level, log: Logger) throws {
         // mem-agent checks the multi-gen LRU through debugfs when it starts,
@@ -72,21 +83,25 @@ enum MemoryAgentProcess {
         )
         try debugfs.mount(createWithPerms: 0o755)
 
-        let cgManager = Cgroup2Manager(group: cgroupPath, logger: log)
-        try cgManager.create()
+        var args = ["--addr", address, "--log-level", Self.logLevel(logLevel)] + option.arguments
+        for exclusion in defaultSystemCgroupExclusions {
+            let needle = "path=\(exclusion.path)"
+            let hasExplicit = option.arguments.contains { arg in
+                arg.contains(needle + ",") || arg.hasSuffix(needle)
+            }
+            if !hasExplicit {
+                args.append(contentsOf: ["--memcg-cgroups", exclusion.flagValue])
+            }
+        }
 
         let runner = ProcessSupervisor.default.reaperCommandRunner
-        var command = Command(
-            path,
-            arguments: ["--addr", address, "--log-level", Self.logLevel(logLevel)] + option.arguments
-        )
+        var command = Command(path, arguments: args)
         // mem-agent compacts through a child `sh`, found on PATH.
         command.environment = ["PATH=/usr/bin:/usr/sbin:/bin:/sbin"]
         command.stdout = .standardOutput
         command.stderr = .standardError
         let subscription = try runner.start(&command)
-        try cgManager.addProcess(pid: command.pid)
-        log.info("started mem-agent-srv", metadata: ["pid": "\(command.pid)", "cgroup": "\(cgroupPath.path)"])
+        log.info("started mem-agent-srv", metadata: ["pid": "\(command.pid)"])
 
         Task { [command] in
             do {

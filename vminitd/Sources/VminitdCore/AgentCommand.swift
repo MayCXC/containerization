@@ -122,37 +122,13 @@ public struct AgentCommand: AsyncParsableCommand {
         try cgManager.create()
         try cgManager.toggleAllAvailableControllers(enable: true)
 
-        // Set memory.high threshold to 80 MiB
-        let high: UInt64 = 80 * 1024 * 1024
-        // Set memory.low to 50 MiB to avoid reclaiming vminitd's memory
-        let low: UInt64 = 50 * 1024 * 1024
-
-        try cgManager.setMemoryHigh(bytes: high)
-        try cgManager.setMemoryLow(bytes: low)
+        // Protect vminitd and its spawned helper binaries (vmexec, mem-agent-srv)
+        // from global container reclaim pressure up to the VM's reserved guest
+        // memory overhead, while leaving memory.high at the kernel default ("max")
+        // so PID 1 is never throttled or forced into synchronous page-cache reclaim:
+        // https://github.com/torvalds/linux/blob/v6.18/Documentation/admin-guide/cgroup-v2.rst
+        try cgManager.setMemoryLow(bytes: VMResources.guestMemoryOverhead)
         try cgManager.addProcess(pid: getpid())
-
-        let memoryMonitor = try MemoryMonitor(
-            cgroupManager: cgManager,
-            threshold: high,
-            logger: log
-        ) { [log] (currentUsage, highMark) in
-            log.warning(
-                "vminitd memory threshold exceeded",
-                metadata: [
-                    "threshold_bytes": "\(high)",
-                    "current_bytes": "\(currentUsage)",
-                    "high_events_total": "\(highMark)",
-                ])
-        }
-
-        let t = Thread { [log] in
-            do {
-                try memoryMonitor.run()
-            } catch {
-                log.error("memory monitor failed: \(error)")
-            }
-        }
-        t.start()
 
         if memoryAgent.enabled {
             try MemoryAgentProcess.start(memoryAgent, logLevel: options.resolvedLogLevel(), log: log)

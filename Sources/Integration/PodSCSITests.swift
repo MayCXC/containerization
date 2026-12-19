@@ -688,6 +688,138 @@ extension IntegrationSuite {
         }
     }
 
+    /// A container whose local `memory.max` is smaller than the pod VM's RAM
+    /// while permitting swap triggers dynamic quantized swap even while VM-wide
+    /// free RAM remains well above `lowerFreeLimit`, survives an anonymous
+    /// allocation past its RAM limit without OOM, and retires swap back to zero
+    /// host files once the allocation exits.
+    func testPodDynamicSwapConstrainedContainer() async throws {
+        let id = "test-pod-dynamic-swap-constrained"
+        let bs = try await bootstrap(id)
+        let swapDir = Self.binPath(name: "\(id)-swap")
+        try FileManager.default.createDirectory(at: swapDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: swapDir) }
+
+        var policy = DynamicSwapPolicy(maxSwapSize: 512.mib())
+        policy.cooldown = .seconds(2)
+        policy.sampleInterval = .milliseconds(250)
+
+        let pod = try LinuxPod(id, vmm: bs.vmm, vm: VMResources(cpus: 2, memoryInBytes: 1024.mib())) { config in
+            config.bootLog = bs.bootLog
+            config.blockDeviceDriver = .virtioSCSI
+            config.dynamicSwap = DynamicSwapConfiguration(directory: swapDir, policy: policy)
+        }
+
+        try await pod.addContainer("capped", rootfs: try cloneRootfs(bs.rootfs, testID: id, containerID: "capped")) { config in
+            config.memoryInBytes = 256.mib()
+            config.swapInBytes = 256.mib()
+            config.process.arguments = ["/bin/sleep", "300"]
+        }
+
+        do {
+            try await pod.create()
+            try await pod.startContainer("capped")
+
+            let initialInfo = try await pod.memoryInfo()
+            guard initialInfo.swapTotalBytes == 0, Self.swapFiles(in: swapDir).isEmpty else {
+                throw IntegrationError.assert(
+                    msg: "expected zero swap at boot, got guest=\(initialInfo.swapTotalBytes) files=\(Self.swapFiles(in: swapDir))"
+                )
+            }
+
+            // Allocate 220 MB in bounded chunks inside the 256 MiB container
+            // (< 20% container RAM free while VM-wide free RAM stays > 65%),
+            // wait for DynamicSwap to attach a quantum, then push to 300 MB
+            // (> 256 MiB RAM cap) so the container swaps without OOM.
+            let spikeOut = BufferWriter()
+            let spikeErr = BufferWriter()
+            let spike = try await pod.execInContainer("capped", processID: "spike") { config in
+                config.arguments = [
+                    "/bin/sh", "-c",
+                    """
+                    set -e
+                    p1=$(head -c 40000000 /dev/zero | tr '\\0' 'a')
+                    p2=$(head -c 40000000 /dev/zero | tr '\\0' 'b')
+                    p3=$(head -c 40000000 /dev/zero | tr '\\0' 'c')
+                    p4=$(head -c 40000000 /dev/zero | tr '\\0' 'd')
+                    p5=$(head -c 40000000 /dev/zero | tr '\\0' 'e')
+                    p6=$(head -c 20000000 /dev/zero | tr '\\0' 'f')
+                    st1=0
+                    for i in $(seq 1 40); do
+                        st1=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)
+                        [ "${st1:-0}" -gt 0 ] && break
+                        sleep 0.25
+                    done
+                    p7=$(head -c 40000000 /dev/zero | tr '\\0' 'g')
+                    for i in $(seq 1 40); do
+                        st2=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)
+                        [ "${st2:-0}" -gt "${st1:-0}" ] && break
+                        sleep 0.25
+                    done
+                    p8=$(head -c 40000000 /dev/zero | tr '\\0' 'h')
+                    sleep 1
+                    len=$(( ${#p1} + ${#p2} + ${#p3} + ${#p4} + ${#p5} + ${#p6} + ${#p7} + ${#p8} ))
+                    echo "len=$len"
+                    swap_cur=$(cat /sys/fs/cgroup/memory.swap.current)
+                    echo "swap_cur=$swap_cur"
+                    test "$len" -eq 300000000
+                    test "$swap_cur" -gt 0
+                    sleep 1
+                    """,
+                ]
+                config.stdout = spikeOut
+                config.stderr = spikeErr
+            }
+            try await spike.start()
+            let spikeStatus = try await spike.wait()
+            let duringReport = try await pod.dynamicSwapReport()
+            let spikeStdout = String(decoding: spikeOut.data, as: UTF8.self)
+            let spikeStderr = String(decoding: spikeErr.data, as: UTF8.self)
+            guard spikeStatus.exitCode == 0 else {
+                throw IntegrationError.assert(
+                    msg: "constrained container spike failed: \(spikeStatus) stdout=\(spikeStdout) stderr=\(spikeStderr)"
+                )
+            }
+            guard let duringReport, duringReport.allocations >= 1 else {
+                throw IntegrationError.assert(
+                    msg: "dynamic swap never allocated for constrained container: \(String(describing: duringReport)) stdout=\(spikeStdout)"
+                )
+            }
+
+            // After the spike exits, swap must retire back to zero quanta and zero host files.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while ContinuousClock.now < deadline {
+                if let report = try await pod.dynamicSwapReport(),
+                    report.retirements >= 1,
+                    report.activeQuanta == 0
+                {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+
+            let finalReport = try await pod.dynamicSwapReport()
+            let finalInfo = try await pod.memoryInfo()
+            let remainingFiles = Self.swapFiles(in: swapDir)
+            let remainingBytes = Self.allocatedSwapBytes(in: swapDir)
+            try await pod.stop()
+
+            guard let finalReport, finalReport.retirements >= 1, finalReport.activeQuanta == 0 else {
+                throw IntegrationError.assert(
+                    msg: "dynamic swap did not retire after constrained container spike: \(String(describing: finalReport))"
+                )
+            }
+            guard finalInfo.swapTotalBytes == 0, remainingFiles.isEmpty, remainingBytes == 0 else {
+                throw IntegrationError.assert(
+                    msg: "swap remained after retirement: guest=\(finalInfo.swapTotalBytes) files=\(remainingFiles) bytes=\(remainingBytes)"
+                )
+            }
+        } catch {
+            try? await pod.stop()
+            throw error
+        }
+    }
+
     // MARK: - Helpers
 
     /// Runs a container with a machine of its own and a disk image mounted at

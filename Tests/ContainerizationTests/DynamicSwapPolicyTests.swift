@@ -289,4 +289,93 @@ struct DynamicSwapPolicyTests {
         let filesAfterRetire = try FileManager.default.contentsOfDirectory(atPath: dir.path)
         #expect(filesAfterRetire.isEmpty)
     }
+
+    @Test func constrainedContainerTriggersSwapAndBlocksEarlyRetirementUnderAmpleVmRam() {
+        var policy = DynamicSwapPolicy(maxSwapSize: 4 * gib)
+        policy.cooldown = .seconds(10)
+        var state = DynamicSwapState(policy: policy)
+        let t0 = ContinuousClock.now
+
+        // VM has 10 GiB free out of 12 GiB (83% free), while a constrained
+        // container (128 MiB RAM, 256 MiB swap limit) reaches 110 MiB working set
+        // (14% free < 20%): must allocate swap despite ample VM-wide free RAM.
+        let vmPlenty = LinuxMemoryInfo(
+            totalBytes: 12 * gib, freeBytes: 9 * gib, availableBytes: 10 * gib,
+            committedBytes: 2 * gib, balloonBytes: nil,
+            swapTotalBytes: 0, swapFreeBytes: 0, swapCachedBytes: 0
+        )
+        let tightContainer = DynamicSwapPolicy.ContainerMemorySample(
+            memoryLimitBytes: 128 * mib,
+            memoryUsageBytes: 118 * mib,
+            inactiveFileBytes: 8 * mib,
+            swapUsageBytes: 0,
+            swapLimitBytes: 256 * mib
+        )
+        guard case .allocate(let q0) = state.step(info: vmPlenty, containers: [tightContainer], at: t0) else {
+            Issue.record("expected swap allocation for constrained container under ample VM RAM")
+            return
+        }
+        #expect(q0.slot == 0)
+        #expect(q0.sizeBytes >= 28 * mib)
+        #expect(q0.sizeBytes <= 256 * mib)
+        state.recordAllocated(q0, at: t0)
+
+        // While the container holds swap and sits in its deadband (22% free),
+        // ample VM-wide free RAM must NOT retire the swap quantum.
+        let vmWithSwap = LinuxMemoryInfo(
+            totalBytes: 12 * gib, freeBytes: 9 * gib, availableBytes: 10 * gib,
+            committedBytes: 2 * gib, balloonBytes: nil,
+            swapTotalBytes: q0.sizeBytes, swapFreeBytes: q0.sizeBytes / 2, swapCachedBytes: 0
+        )
+        let containerUsingSwap = DynamicSwapPolicy.ContainerMemorySample(
+            memoryLimitBytes: 128 * mib,
+            memoryUsageBytes: 108 * mib,
+            inactiveFileBytes: 0,
+            swapUsageBytes: q0.sizeBytes / 2,
+            swapLimitBytes: 256 * mib
+        )
+        #expect(state.step(info: vmWithSwap, containers: [containerUsingSwap], at: t0.advanced(by: .seconds(15))) == .none)
+        #expect(state.step(info: vmWithSwap, containers: [containerUsingSwap], at: t0.advanced(by: .seconds(30))) == .none)
+        #expect(state.phase == .steady)
+
+        // Once the container frees its working set and swap usage drops to 0,
+        // swap retires cleanly back to zero quanta.
+        let containerRecovered = DynamicSwapPolicy.ContainerMemorySample(
+            memoryLimitBytes: 128 * mib,
+            memoryUsageBytes: 16 * mib,
+            inactiveFileBytes: 0,
+            swapUsageBytes: 0,
+            swapLimitBytes: 256 * mib
+        )
+        let vmRecovered = LinuxMemoryInfo(
+            totalBytes: 12 * gib, freeBytes: 10 * gib, availableBytes: 10 * gib,
+            committedBytes: 2 * gib, balloonBytes: nil,
+            swapTotalBytes: q0.sizeBytes, swapFreeBytes: q0.sizeBytes, swapCachedBytes: 0
+        )
+        #expect(state.step(info: vmRecovered, containers: [containerRecovered], at: t0.advanced(by: .seconds(31))) == .none)
+        #expect(state.phase == .overfed)
+        guard case .retire(let retired) = state.step(info: vmRecovered, containers: [containerRecovered], at: t0.advanced(by: .seconds(42))) else {
+            Issue.record("expected swap retirement after constrained container recovered")
+            return
+        }
+        #expect(retired.slot == 0)
+        state.recordRetired(slot: retired.slot, at: t0.advanced(by: .seconds(42)))
+        #expect(state.quanta.isEmpty)
+    }
+
+    @Test func zeroSwapLimitContainerNeverTriggersSwap() {
+        let policy = DynamicSwapPolicy(maxSwapSize: 4 * gib)
+        let vmPlenty = LinuxMemoryInfo(
+            totalBytes: 12 * gib, freeBytes: 10 * gib, availableBytes: 10 * gib,
+            committedBytes: 2 * gib, balloonBytes: nil
+        )
+        let noSwapContainer = DynamicSwapPolicy.ContainerMemorySample(
+            memoryLimitBytes: 128 * mib,
+            memoryUsageBytes: 125 * mib,
+            inactiveFileBytes: 0,
+            swapUsageBytes: 0,
+            swapLimitBytes: 0
+        )
+        #expect(policy.memoryTarget(vmPlenty, containers: [noSwapContainer]) <= 0)
+    }
 }

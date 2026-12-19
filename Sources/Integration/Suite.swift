@@ -648,6 +648,7 @@ struct IntegrationSuite: AsyncParsableCommand {
                 Test("container memory compaction", testContainerMemoryCompaction),
                 Test("pod memory balloon policy", testPodMemoryBalloonPolicy),
                 Test("pod dynamic quantized swap", testPodDynamicQuantizedSwap),
+                Test("pod dynamic swap constrained container", testPodDynamicSwapConstrainedContainer),
                 Test("container memory agent slab and cgroup", testContainerMemoryAgentSlabAndCgroup),
             ]
         }
